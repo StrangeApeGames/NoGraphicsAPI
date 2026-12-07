@@ -89,8 +89,8 @@ int main() {
     printf("Using %s\n", caps.device_name);
 
 	// Shaders
-    const Span<byte> vertex_code = read_shader(NOGRAPHICSAPI_CUBE_VERTEX_SHADER_PATH);
-    const Span<byte> fragment_code = read_shader(NOGRAPHICSAPI_CUBE_FRAGMENT_SHADER_PATH);
+    const gpu::Span<byte> vertex_code = read_shader(NOGRAPHICSAPI_CUBE_VERTEX_SHADER_PATH);
+    const gpu::Span<byte> fragment_code = read_shader(NOGRAPHICSAPI_CUBE_FRAGMENT_SHADER_PATH);
 	PSO* cube_pso = create_graphics_pso(device, {
         .vertex = {.code = {vertex_code.data, vertex_code.size}, .entry_point = "vertexMain"},
         .fragment = {.code = {fragment_code.data, fragment_code.size}, .entry_point = "fragmentMain"},
@@ -113,10 +113,10 @@ int main() {
     const GpuCpuRange<byte> frame_ranges[2]{data_allocator.allocate(4096), data_allocator.allocate(4096)};
     const GpuCpuRange<CubeVertex> vertex_allocation = data_allocator.allocate<CubeVertex>(cube_vertex_count);
     const GpuCpuRange<uint16> index_allocation = data_allocator.allocate<uint16>(cube_index_count);
-    const GpuCpuRange<byte> upload_allocation = data_allocator.allocate(texture_byte_count);
+    byte* texture_bytes = new byte[texture_byte_count];
     memcpy(vertex_allocation.cpu, cube_vertices, sizeof(cube_vertices));
 	memcpy(index_allocation.cpu, cube_indices, sizeof(cube_indices));
-    read_binary_file(NOGRAPHICSAPI_CUBE_TEXTURE_PATH, Span<byte>(upload_allocation.cpu, texture_byte_count));
+    read_binary_file(NOGRAPHICSAPI_CUBE_TEXTURE_PATH, Span<byte>(texture_bytes, texture_byte_count));
 
 	UploadQueue uploads(device, texture_byte_count);
 	TextureDescriptorHeap* texture_descriptor_heap = create_texture_descriptor_heap(device, 1);
@@ -129,12 +129,13 @@ int main() {
 	CommandBuffer* texture_commands = begin_commands(command_pools[0]);
 
 	// Textures
-	PlacedTexture texture = texture_allocator.allocate(texture_commands, {
+	PlacedTexture texture = texture_allocator.allocate({
 		.extent = {.x = texture_width, .y = texture_height, .z = 1},
 		.format = Format::rgba8_srgb,
 		.usage = TextureUsage::sampled | TextureUsage::transfer_destination,
 	});
 
+	initialize_texture(texture_commands, texture.texture);
 	write_texture_descriptor(texture_descriptor_heap, 0, texture.texture, TextureDescriptorType::sampled);
 	write_sampler_descriptor(sampler_descriptor_heap, 0, {
 		.min_filter = Filter::nearest,
@@ -145,7 +146,8 @@ int main() {
 	end_commands(texture_commands);
 	latest_completion.value++;
 	submit(device, {.commands = {texture_commands}, .completion = latest_completion});
-    uploads.upload_texture(texture.texture, {upload_allocation.cpu, texture_byte_count});
+    uploads.upload_texture(texture.texture, {texture_bytes, texture_byte_count});
+    delete[] texture_bytes;
     uploads.wait();
     uploads.destroy();
 
@@ -159,7 +161,7 @@ int main() {
 	{
         if (latest_completion.value >= 2)
             wait_timeline({.semaphore = latest_completion.semaphore, .value = latest_completion.value - 1});
-        BumpAllocator frame_data(frame_ranges[latest_completion.value % 2]);
+        BumpAllocator frame_data(frame_ranges[latest_completion.value % 2], get_device_caps(device).root_alignment);
         CommandPool* command_pool = command_pools[latest_completion.value % 2];
         reset_command_pool(command_pool);
         CommandBuffer* commands = begin_commands(command_pool);
@@ -174,11 +176,12 @@ int main() {
 				wait_timeline(latest_completion);
 			destroy_render_view(depth_render_view);
 			texture_allocator.free(depth);
-			depth = texture_allocator.allocate(commands, {
+			depth = texture_allocator.allocate({
 				.extent = {.x = frame.extent.x, .y = frame.extent.y, .z = 1},
 				.format = Format::d32_float,
 				.usage = TextureUsage::depth_stencil_attachment,
 			});
+			initialize_texture(commands, depth.texture);
 			depth_render_view = create_render_view(depth.texture);
 			depth_extent = frame.extent;
 		}
@@ -210,7 +213,7 @@ int main() {
         float4x4 projection = math::perspective_rh_zo(45.0f * math::pi / 180.0f,
                                                      float(frame.extent.x) / float(frame.extent.y), 0.1f, 100.0f);
         projection.rows[1].y = -projection.rows[1].y;
-		const GpuCpuRange<CubeRootArguments> root = frame_data.allocate<CubeRootArguments>();
+		const GpuCpuRange<CubeRootArguments> root = frame_data.allocate_root<CubeRootArguments>();
         *root.cpu = {
             .vertices = vertex_allocation.gpu,
             .transform = projection * view * math::rotation_y(radians_per_frame * float(frame_index++)),

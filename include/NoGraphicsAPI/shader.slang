@@ -5,16 +5,16 @@
 
 #ifdef NOGRAPHICSAPI_METAL
 
-// StructuredBuffer preserves the C layout of vectors, matrices and GPU pointers. Metal ConstantBuffer does not.
-#define GPU_ROOT_DEFAULT(type, name) [[vk::binding(0)]] StructuredBuffer<type> name##_storage : register(t0); static type name = name##_storage[0]
+#define GPU_ROOT_DEFAULT(type, name) GPU_ROOT_IMPL(type, name, 16)
 #define GPU_ROOT_IMPL(type, name, alignment) \
-    [[vk::binding(0)]] StructuredBuffer<type> name##_storage : register(t0); \
-    static type name = gpu_root_aligned_storage(name##_storage, alignment)[0]
+    [[vk::binding(0)]] ConstantBuffer<type> name##_storage : register(b0); \
+    property ConstantBuffer<type> name { [ForceInline] get { return gpu_root_aligned_storage(name##_storage, alignment); } }
 #define GPU_ADDRESS(value) __getAddress(value)
 
 [ForceInline]
-StructuredBuffer<T> gpu_root_aligned_storage<T>(StructuredBuffer<T> storage, constexpr int alignment)
+ConstantBuffer<T> gpu_root_aligned_storage<T>(ConstantBuffer<T> storage, constexpr int alignment)
 {
+    static_assert(sizeof(T) % 16 == 0, "Root structs require a 16-byte stride and native vector alignment; pointed-to data uses C layout");
     __intrinsic_asm "(__builtin_assume((reinterpret_cast<ulong>($0) & ($1 - 1)) == 0), $0)";
 }
 
@@ -49,10 +49,21 @@ T gpu_sampler<T : IOpaqueDescriptor = SamplerState>(uint index)
     return gpu_sampler_value<T>(gpu_sampler_heap[index]);
 }
 
+#elif defined(NOGRAPHICSAPI_DESCRIPTOR_BUFFER)
+
+#define GPU_ROOT_DEFAULT(type, name) GPU_ROOT_IMPL(type, name, 16)
+#define GPU_ROOT_IMPL(type, name, alignment) \
+    struct name##_pointer { type* address; }; \
+    [[vk::push_constant]] ConstantBuffer<name##_pointer> name##_storage; \
+    static type name = loadAligned<alignment>(name##_storage.address)
+#define GPU_ADDRESS(value) (&(value))
+
+import shader_descriptor_buffer;
+
 #elif defined(NOGRAPHICSAPI_COMPATIBLE)
 
 // The push constant is the root's GPU address, and gpu_texture and gpu_sampler index the descriptor set's arrays.
-#define GPU_ROOT_DEFAULT(type, name) GPU_ROOT_IMPL(type, name, 4)
+#define GPU_ROOT_DEFAULT(type, name) GPU_ROOT_IMPL(type, name, 16)
 #define GPU_ROOT_IMPL(type, name, alignment) \
     [[vk::push_constant]] cbuffer name##_push_constants { type* name##_address; }; \
     static type* name = name##_address
@@ -62,7 +73,7 @@ import shader_compatible;
 
 #else
 
-#define GPU_ROOT_DEFAULT(type, name) GPU_ROOT_IMPL(type, name, 4)
+#define GPU_ROOT_DEFAULT(type, name) GPU_ROOT_IMPL(type, name, 16)
 #define GPU_ROOT_IMPL(type, name, alignment) [[vk::binding(0, 0)]] ConstantBuffer<type> name
 #define GPU_ADDRESS(value) (&(value))
 

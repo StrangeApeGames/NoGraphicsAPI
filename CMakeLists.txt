@@ -34,7 +34,7 @@ if(APPLE)
     if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
         set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0")
     elseif(CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "26.0")
-        message(FATAL_ERROR "The Metal 4 backend requires macOS or iOS 26 or newer")
+        message(FATAL_ERROR "The Metal backend requires macOS or iOS 26 or newer")
     endif()
     enable_language(OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 20)
@@ -65,7 +65,7 @@ target_include_directories(NoGraphicsAPI PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 if(APPLE)
-    target_link_libraries(NoGraphicsAPI PRIVATE "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+    target_link_libraries(NoGraphicsAPI PRIVATE "-framework Metal" "-framework Foundation" "-framework QuartzCore" "-framework CoreGraphics")
     target_compile_options(NoGraphicsAPI PRIVATE -fno-objc-arc)
 else()
     target_link_libraries(NoGraphicsAPI PUBLIC Vulkan::Headers PRIVATE Vulkan::Vulkan)
@@ -90,6 +90,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 add_subdirectory(utility)
+include(cmake/NoGraphicsAPIShaders.cmake)
 
 if(NOGRAPHICSAPI_BUILD_EXAMPLES)
     add_subdirectory(examples)
@@ -131,6 +132,8 @@ install(EXPORT NoGraphicsAPITargets
 install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/NoGraphicsAPIConfig.cmake
         ${CMAKE_CURRENT_BINARY_DIR}/NoGraphicsAPIConfigVersion.cmake
+        cmake/NoGraphicsAPIShaders.cmake
+        tools/compile_shader.py
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/NoGraphicsAPI
 )
 install(FILES

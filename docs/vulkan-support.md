@@ -12,23 +12,21 @@ The result has no public descriptor sets, descriptor pools, descriptor-set layou
 layouts, render passes, or framebuffers. Vulkan objects still exist where the driver requires them,
 but they do not shape the application-facing model.
 
-The current backend targets desktop Vulkan 1.4. MoltenVK is intentionally unsupported, and Win32 is
-the only presentation backend. Headless library builds are supported on the other configured
-desktop platforms.
+The Vulkan 1.4 backend supports headless devices and native presentation on Win32, Wayland and X11.
+Apple platforms use the Metal backend.
 
 ## Vulkan feature surface
 
 Support is determined by extension enumeration and feature queries at startup. A Vulkan version
 alone is not enough; this table highlights the dependencies that shape the API rather than every
-conventional feature checked by device creation. It is the full tier's; older GPUs get the
+conventional feature checked by device creation. It is the full tier's; older Vulkan 1.3 GPUs get the
 [compatible tier](#compatible-tier).
 
 | Requirement | Contribution to the model |
 |---|---|
 | Vulkan 1.4 and `maintenance5` | Modern pipeline creation, including inline shader code without temporary shader modules. |
-| [`VK_EXT_descriptor_heap`][descriptor-heap] | Application-owned heaps, host descriptor writes, layout-free pipelines, and `vkCmdPushDataEXT`. |
-| [`VK_KHR_shader_untyped_pointers`][untyped-pointers] | Supplies the shader-untyped-pointer capability required by the descriptor-heap SPIR-V path. |
-| [`VK_KHR_device_address_commands`][address-commands] | Index, indirect, and copy commands consume GPU addresses rather than buffer handles. |
+| [`VK_EXT_descriptor_heap`][descriptor-heap] with [`VK_KHR_shader_untyped_pointers`][untyped-pointers], or `VK_EXT_descriptor_buffer` | Native heaps use layout-free pipelines and `vkCmdPushDataEXT`; descriptor buffers use private layouts and an eight-byte root push constant. |
+| [`VK_KHR_device_address_commands`][address-commands] (optional) | Index, indirect, and copy commands consume GPU addresses directly. Otherwise addresses resolve to buffers and offsets. |
 | [`VK_KHR_unified_image_layouts`][unified-layouts] (optional) | Optimizes ordinary `GENERAL` image use; the public model is unchanged without it. |
 | [`VK_EXT_mesh_shader`][mesh-shader] | Required task and mesh shader support for direct and indirect workgroup draws. |
 | Buffer device address | Gives GPU heaps 64-bit shader addresses for their lifetime and enables typed pointer fields in shared structures. |
@@ -36,64 +34,70 @@ conventional feature checked by device creation. It is the full tier's; older GP
 | Core Vulkan dynamic state | Command-set viewport, scissor, and exposed depth/stencil state. |
 | Timeline semaphores | Application-visible completion points and cross-queue waits; private swapchain retirement. |
 | 64-bit timestamps (optional) | Supported queues capture GPU markers; `read_timestamps(pool)` retrieves them into CPU memory after submission completion. |
-| Shader and layout features | Scalar layout, float16, 16-bit push/storage access, draw parameters, independent blending, and formatless storage-image access. |
-| Texture features | At least BC or ASTC LDR compression; exact format and usage support remains queryable. |
-| Win32 WSI | `VK_KHR_surface`, `VK_KHR_win32_surface`, `VK_KHR_swapchain`, and the maintenance extensions listed below. |
+| Shader and layout features | Scalar layout, float16, 16-bit storage access, draw parameters, and independent blending. |
+| Texture features | Compression is reported through `DeviceCaps`; exact format and usage support is queried with `supports_texture_format`. |
+| Presentation | `VK_KHR_surface`, `VK_KHR_get_surface_capabilities2`, `VK_KHR_swapchain` and the Win32, Wayland or Xlib surface extension. |
 
-Windowed devices also require `VK_KHR_get_surface_capabilities2`,
-`VK_KHR_surface_maintenance1`, and [`VK_KHR_swapchain_maintenance1`][swapchain-maintenance]. The
-original EXT variants are accepted as a paired fallback. Swapchain maintenance supplies a completion
-fence for each presentation.
-Debug builds enable `VK_EXT_debug_utils` and the Khronos validation layer when available.
+Windowed devices use `VK_KHR_surface_maintenance1` and [`VK_KHR_swapchain_maintenance1`][swapchain-maintenance]
+when available, with the original EXT variants also accepted. Swapchain maintenance supplies a completion
+fence for each presentation. Drivers without maintenance use core presentation with one render-finished
+semaphore per swapchain image and a presentation-queue wait at swapchain replacement and shutdown.
+Debug builds enable `VK_EXT_debug_utils` and the Khronos validation layer when available, and other builds
+enable them with `DeviceDesc::validation`. `DeviceDesc::pipeline_cache_data` and `get_pipeline_cache_data()`
+persist Vulkan's pipeline cache across runs.
 
 ## Compatible tier
 
-`create_device` picks one of two tiers for the device and reports it in `DeviceCaps::tier`. A device
-with everything above gets the full tier. One without `VK_EXT_descriptor_heap`,
-`VK_KHR_device_address_commands`, `VK_KHR_shader_untyped_pointers` or `VK_EXT_mesh_shader`, such as a
-GTX 10, an RX 5000 or 6000, Polaris, Arc or Iris Xe, gets the compatible tier when it has Vulkan 1.3
-with `maintenance5`, descriptor indexing (runtime arrays, partially bound, update-after-bind sampled
-images, storage images and samplers, non-uniform sampled-image indexing), and the rest of the table
-above but `shaderFloat16` and `storagePushConstant16`. A device that fits neither fails with one
-message naming the GPU, its driver and what it lacks. `DeviceDesc::force_compatible_tier` picks the
-compatible tier on a full-tier device, to test it.
+`create_device()` picks `DeviceTier::full` or `DeviceTier::compatible` and reports it in `DeviceCaps::tier`.
+A device with Vulkan 1.4, `VK_EXT_mesh_shader`, `shaderFloat16`, and either `VK_EXT_descriptor_heap` +
+`VK_KHR_shader_untyped_pointers` or `VK_EXT_descriptor_buffer` gets the full tier. Older Vulkan 1.3 GPUs
+such as GTX 10, RX 5000/6000, Polaris, Arc, or Iris Xe get the compatible tier when they have `maintenance5`
+(core 1.4 or `VK_KHR_maintenance5`) and Vulkan 1.2 descriptor indexing (runtime arrays, partially bound,
+update-after-bind sampled images, storage images and samplers, non-uniform sampled-image indexing).
+`DeviceDesc::force_descriptor_buffer`, `force_compatible_tier`, and `force_no_present_fences` exercise
+the fallback paths on full-tier GPUs.
 
-The API and its model are the same; the Vulkan calls under them differ:
+On the compatible tier:
 
-| | Full tier | Compatible tier |
-|---|---|---|
-| Texture and sampler heaps | Descriptor heaps | One update-after-bind, partially bound descriptor set made with the device: binding 0 sampled images, 1 storage images, 2 samplers. Slot *i* is heap index *i*. `DeviceDesc::compatible_texture_descriptor_capacity` and `compatible_sampler_descriptor_capacity` size it |
-| Root | `vkCmdPushDataEXT` | An eight-byte push constant holding the root's address, in one pipeline layout every pipeline shares |
-| Index, indirect and copy commands | Address commands | Classic commands on the buffer that backs the address's GPU heap, found in a table of up to `max_heap_buffers` heaps |
-| Mesh shaders | Required | Absent: mesh PSOs and meshlet draws assert |
-| Upload staging | Device-local CPU-visible memory | `MemoryType::upload`, in system memory, so a GPU without Resizable BAR keeps its small BAR |
+- Textures and samplers share one update-after-bind, partially bound descriptor set (`NoGraphicsAPICompatible.cpp`),
+  sized by `DeviceDesc::compatible_texture_descriptor_capacity` and `compatible_sampler_descriptor_capacity`,
+  with an eight-byte root push constant. Descriptor copies are unavailable.
+- Index, indirect, and copy commands use `BufferAddressMap` (up to `max_heap_buffers` live GPU heaps,
+  queried via `get_heap_buffer_stats()`), and `UploadQueue` uses `MemoryType::upload` in host memory.
+- Mesh shaders and `shaderFloat16` are absent. Shaders compile a second SPIR-V with `-DNOGRAPHICSAPI_COMPATIBLE`
+  and `--target-env vulkan1.3`.
 
-Shaders compile a second SPIR-V for the compatible tier, with `-DNOGRAPHICSAPI_COMPATIBLE` and without
-`-capability spvDescriptorHeapEXT`. `shader.slang` then reads the root through the push constant, and
-`gpu_texture` and `gpu_sampler` index the set's arrays, which `shader_compatible.slang` declares once
-for every module of a shader. Pass the define before any `-r` module. Validate with
-`--target-env vulkan1.3`, and keep the `Float16` capability out for GPUs without `shaderFloat16`.
+`DeviceCaps::storage_input_output16` and `storage_push_constant16` reflect the advertised Vulkan features
+and are enabled only when supported. Neither is required to create a device. The former permits 16-bit
+shader stage interfaces; the latter describes Vulkan push-constant storage, not pointed-to root members.
+Metal reports 16-bit stage interfaces and leaves the Vulkan-only push-constant flag false.
 
-On the compatible tier a device has one texture heap and one sampler heap, descriptor copies are not
-available, and GPU heaps are created and destroyed while no other thread records commands.
-Without swapchain_maintenance1, presentation uses no present fences: render-finished semaphores are per swapchain image,
-acquire semaphores are reused after their submit completes on the presentation timeline, and a recreate waits for queue
-zero to idle. `DeviceDesc::force_no_present_fences` tests it.
+Storage-image usage requires per-format read/write-without-format support. Vulkan 1.3+ permits these
+[SPIR-V capabilities](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html) independently of the legacy
+`shaderStorageImageReadWithoutFormat` and `shaderStorageImageWriteWithoutFormat` feature bits; those bits
+are neither required nor enabled. BC/ASTC compression is also optional for device creation; applications
+must check their asset formats before using them.
 
 ## GPU heaps and application-side allocation
 
-The backend requires device-local host-visible coherent memory for mapped heaps and descriptor
-heaps, plus compatible device-local memory for GPU-only heaps and textures. A readback heap is the
-exception: it requires host-visible coherent memory, prefers host-cached, and avoids device-local,
-so the CPU reads it from cached system memory on a discrete GPU. GPU-only selections
+The backend requires device-local host-visible coherent memory for upload heaps and descriptor
+heaps, plus compatible device-local memory for GPU-only heaps and textures. Readback heaps require
+host-visible coherent memory and prefer host-cached types, including system RAM on discrete GPUs.
+They stay mapped; callers must complete GPU writes and make them available to host reads before accessing them.
+Coherent memory needs no explicit mapped-range invalidation. GPU-only selections
 prefer a non-host-visible type, but can use a host-visible UMA type without mapping or exposing it.
-There is no host-only or non-coherent fallback path.
+Upload and descriptor heaps have no host-only fallback. Non-coherent mapped memory is not used.
 
 `create_gpu_heap()` returns one application-sized block. `cpu_visible`, `gpu_only`, and `readback`
 provide addressable data storage. Opaque texture and sampler descriptor heaps use separate creation APIs.
 `GpuCpuRange<T>::size` is always bytes, regardless of `T`, and a GPU-only heap has a null CPU pointer.
 
-Application data has no backend suballocator. The optional utility library provides fixed-16-byte
+When device-address commands are unavailable, index, indirect and copy operations resolve addresses through
+the same table used by Metal. Each command range must fit in one GPU heap; at most 64 GPU heaps may be live
+per device. Lookups use binary search with atomic version checks; only table updates serialize.
+Devices with the extension pass command addresses directly and do not allocate the table.
+
+Application data has no backend suballocator. The optional utility library provides linear
 `BumpAllocator` and reusable `HeapAllocator` policies over `GpuHeap::range`; the graphics API does not
 depend on either policy. `BumpAllocator::allocate_atomic()` provides relaxed-atomic concurrent worker
 reservations that return disjoint mapped ranges. All other allocator operations require exclusive access
@@ -134,7 +138,7 @@ owning heap. Buffers therefore never need descriptor slots.
 | `dispatch_indirect()` | `vkCmdDispatchIndirect2KHR`. |
 | Buffer and texture copies | `vkCmdCopyMemoryKHR`, `vkCmdCopyMemoryToImageKHR`, and `vkCmdCopyImageToMemoryKHR`. |
 
-Vulkan always reports `DeviceCaps::indirect_mesh_draw`; the required mesh and device-address-command extensions provide it.
+Vulkan always reports `DeviceCaps::indirect_mesh_draw`; the required mesh extension provides both address-based and buffer-based indirect commands.
 
 Address commands use fully bound storage-buffer ranges. Interior ranges are valid, so applications
 can suballocate and pass only the relevant byte interval. Interior-pointer alignment, bounds, and
@@ -147,15 +151,17 @@ in root data; indexed draws bind only the index address range required by Vulkan
 
 Texture and sampler descriptors live in opaque `TextureDescriptorHeap` and `SamplerDescriptorHeap`
 objects created with application-selected slot capacities. `write_texture_descriptor(heap, index, ...)`
-and `write_sampler_descriptor(heap, index, ...)` encode descriptors into private mapped storage.
-`copy_texture_descriptors()` and `copy_sampler_descriptors()` copy indexed ranges synchronously on the CPU,
-including overlapping ranges. Native bytes, strides, reserved regions, and GPU addresses remain private.
+and `write_sampler_descriptor(heap, index, ...)` encode descriptors in a cached CPU array allocated with the heap,
+then copy those bytes to private mapped storage. `copy_texture_descriptors()` and `copy_sampler_descriptors()`
+copy indexed ranges through that CPU array, including overlapping ranges, without reading mapped GPU memory.
+Native bytes, strides, reserved regions, and GPU addresses remain private.
 
-`set_texture_descriptor_heap()` and `set_sampler_descriptor_heap()` bind those heaps. Shaders retain
-native resource and sampler heap access through the shared `gpu_texture` and `gpu_sampler`
-helpers; heap-using shaders compile for
-[`SPV_EXT_descriptor_heap`][spirv-heap]. Arbitrary GPU writes or copies of descriptor bytes are not part of
-this portable contract.
+`set_texture_descriptor_heap()` and `set_sampler_descriptor_heap()` bind those heaps. Shared `gpu_texture`
+and `gpu_sampler` helpers use native [`SPV_EXT_descriptor_heap`][spirv-heap] access or descriptor-buffer
+arrays selected at shader compilation. The latter keeps separate sampled/storage planes with the same
+application indices, and retains native image views and samplers until their final descriptor copy is overwritten or destroyed.
+Descriptor writes encode into cached CPU storage before copying to write-only GPU mappings on both paths.
+Arbitrary GPU writes or copies of descriptor bytes are not part of this portable contract.
 
 Texture views can select a compatible format only when `TextureDesc::mutable_format` is enabled;
 they can select a mip/layer range and color, depth, or stencil aspect. The default
@@ -179,7 +185,7 @@ allows eager heap creation, so `SizeAlign` deliberately exposes no memory-type b
 `get_texture_size_align()` reports a concrete texture's placement requirement.
 `DeviceCaps::texture_heap_alignment` is the common allocator granularity selected for the supported
 profile; it is not a Vulkan guarantee for arbitrary image create descriptions. Utility
-`TextureAllocator` uses that granularity and returns a POD `PlacedTexture`. Pass the aggregate back to
+`TextureAllocator` uses that granularity and returns a POD `PlacedTexture` containing an uninitialized texture. Pass the aggregate back to
 the same allocator after GPU use has completed. The API does not track texture-to-heap or
 texture-to-descriptor dependencies.
 
@@ -187,38 +193,42 @@ Texture upload and readback go through buffer-backed `GpuRange` values with
 `copy_memory_to_texture()` and `copy_texture_to_memory()`. The application retires texture-heap ranges
 with its submission timeline.
 
-`TextureDesc::aliasable` allows resident images and views to share a placement, with only one alias
-in use at a time. Reserve enough bytes and alignment for every image and use aliasable descriptions
-for both sizing and creation. Creation uses `VK_IMAGE_CREATE_ALIAS_BIT` and defers initialization.
-Descriptors and views can remain resident while the application selects the active alias.
+`create_texture(device, desc, heap, offset)` creates and binds an image without recording GPU commands.
+Views and descriptors can be created immediately. Before first GPU use, call `initialize_texture(commands, texture)`
+outside rendering to initialize its metadata with a whole-image `UNDEFINED` to `GENERAL` transition.
+This discards contents; clear or overwrite the texture before reading it.
 
-Before first use and each subsequent handoff, `activate_texture_alias()` records a global memory
-dependency followed by a whole-image discard transition from `UNDEFINED` to `GENERAL`. Record it
-outside rendering, after the previous alias's uses on the same queue; synchronize other queues with
-timeline waits. Clear or overwrite before reading: differently formatted aliases do not preserve
-each other's contents. The application manages overlapping ranges; the backend has no alias registry.
+Textures can share a placement with disjoint periods of GPU use. Reserve enough bytes and alignment
+for every image, and reinitialize the incoming texture after writes through another alias. The caller
+must synchronize prior storage accesses and make writes available with ordinary barriers or timeline
+waits before initialization. Initialization orders its metadata work before subsequent texture accesses;
+it does not issue a global memory barrier. Views and descriptors remain resident, and the backend has no alias registry.
 See Vulkan's [memory aliasing rules](https://docs.vulkan.org/spec/latest/chapters/resources.html#resources-memory-aliasing).
 
 ## Root ABI
 
 Each draw, mesh draw, and dispatch accepts a GPU root pointer. The backend pushes that eight-byte
-address with `vkCmdPushDataEXT`; it neither allocates storage nor copies the root structure.
+address with `vkCmdPushDataEXT` on native heaps or `vkCmdPushConstants` on descriptor buffers;
+it neither allocates storage nor copies the root structure. Only the address occupies push constants, so
+16-bit root members are loaded from GPU memory independently of `DeviceCaps::storage_push_constant16`.
 One root is shared by all active graphics stages. Roots may contain typed GPU pointers, texture and
 sampler indices, and scalar, vector and matrix values.
 
-Application-owned roots must be 16-byte aligned and remain live until GPU use finishes. For transient
-CPU-written roots, use a `BumpAllocator` over mapped storage protected by a frame timeline. GPU shaders
+Application-owned root addresses must satisfy `DeviceCaps::root_alignment` and remain live until GPU use finishes.
+Native heaps require the larger of 16 and `minUniformBufferOffsetAlignment`. Descriptor buffers and Metal require 16 bytes. For transient
+CPU-written roots, use `BumpAllocator::allocate_root<T>()` over mapped storage protected by a frame timeline. GPU shaders
 can produce roots for later draws/dispatches; synchronize writes with `Access::shader_read` at the
 consuming stages. That access includes uniform-buffer reads. See [the root contract](slang.md#root-and-pointer-layout).
 
-Pipelines are created with `VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT` and a null pipeline layout.
-The backend never records push constants, descriptor sets, descriptor buffers, or push descriptors,
-so command buffers remain entirely in descriptor-heap mode.
+Native heap pipelines use `VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT` and a null pipeline layout.
+Descriptor-buffer pipelines use `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT`, fixed internal descriptor layouts,
+and descriptor-buffer binding/offset commands. Neither path allocates, updates or binds descriptor sets.
 
-The shader's binding-zero uniform buffer maps directly to the address in push data through
+On native heaps, the shader's binding-zero uniform buffer maps directly to the address in push data through
 [`VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT`](https://docs.vulkan.org/refpages/latest/refpages/source/VkDescriptorSetAndBindingMappingEXT.html).
 This preserves uniform-buffer access instead of physical-storage-buffer loads through a BDA pointer,
 allowing the driver to use its constant-buffer optimizations and prefetch paths.
+The descriptor-buffer variant loads the same root through a typed GPU pointer with the declared alignment.
 BDA can receive equivalent optimizations, so any performance advantage depends on the GPU, driver and workload.
 There is no root descriptor or descriptor-set binding. The shader ABI changes from a full push-data
 structure to one address; rebuild existing Vulkan shader binaries. Separate roots per stage and
@@ -229,8 +239,13 @@ SPIRV-Tools 2026.3+ are required; see [the shader contract](slang.md).
 
 ## Resource-free barriers and unified image layout
 
-`barrier()` maps stage and access masks to one global `VkMemoryBarrier2` in
-`vkCmdPipelineBarrier2`. It has no texture or buffer parameter. The application describes the real
+`barrier()` combines consecutive global dependencies into one `VkMemoryBarrier2`, using the union of their stage/access masks.
+This preserves dependency chains; separate entries in one Vulkan call would be independent. The combined dependency emits before
+the next draw, dispatch, copy, render-pass boundary, timestamp or command-buffer end. Bindings do not split the batch, repeated masks
+add no work, and each command buffer needs only one pending dependency. The acquire transition joins the next batch.
+Texture metadata initialization flushes preceding dependencies before its transition because it can access aliased storage.
+`Stage::dispatch_indirect` and `Stage::indirect` both map to Vulkan's `DRAW_INDIRECT` stage, which covers draw and dispatch argument reads.
+The call has no texture or buffer parameter. The application describes the real
 producer/consumer hazard, while resource identity and image-layout bookkeeping disappear from the
 public API.
 
@@ -240,7 +255,7 @@ efficient rather than merely legal.
 
 The backend privately handles the two unavoidable cases:
 
-- a newly created image receives its initial `UNDEFINED` to `GENERAL` transition before first use;
+- `initialize_texture()` transitions a newly created or reused image from `UNDEFINED` to `GENERAL`;
 - swapchain images transition between `GENERAL` and `PRESENT_SRC_KHR` around presentation.
 
 Resource-free barriers do not imply automatic synchronization. Applications still issue a barrier
@@ -248,8 +263,11 @@ for actual read/write hazards and use timeline points for reuse of mutable CPU/G
 
 ## Pipelines, rendering, and mesh work
 
-Graphics, mesh, and compute PSOs accept `ShaderStage` with SPIR-V in byte-sized `code`,
+Graphics, mesh, and compute PSOs accept `ShaderStage` with a `.shader` shader package in byte-sized `code`,
 and an explicit `entry_point` (default `main`). Vulkan ignores `threadgroup_size`; SPIR-V carries that metadata.
+The [public shader build helper](slang.md#build-and-stage-artifacts) packages both binding variants from one source.
+PSO creation selects the device's variant without runtime compilation or translation. Native heaps retain native SPIR-V;
+descriptor-buffer devices use the separately compiled variant. Raw native-heap SPIR-V remains supported on native heaps.
 Vulkan 1.4 maintenance5 lets pipeline
 stages take inline `VkShaderModuleCreateInfo`, and descriptor-heap pipelines need no pipeline
 layout. Graphics and mesh PSOs retain attachment compatibility, rasterization, and blend state;
@@ -261,6 +279,11 @@ load/store state and clears are specified at the rendering call. Barriers remain
 not implied by rendering boundaries. Each `begin_render_pass()` sets a full render-area viewport and
 scissor and disables depth/stencil, preventing state from leaking between passes. Applications call
 `set_viewport()`, `set_scissor()`, or `set_depth_stencil()` after beginning a pass to override those defaults.
+Bind a graphics or mesh PSO inside each pass before drawing, including resumed segments; relying on a
+previous pass's pipeline binding is outside the API contract.
+Rebind compute before dispatching after a render pass as well. The wrapper stores no selected PSO and never restores one;
+only explicit `bind_pso()` calls emit `vkCmdBindPipeline`. Vulkan preserves native bindings across rendering boundaries,
+so semantic invalidation does not clear native state or diagnose a missing bind.
 
 `RenderingFlags::suspending` and `resuming` split one pass across independently recorded command buffers.
 Each segment repeats the rendering description and has its own begin/end pair; only the first loads
@@ -324,14 +347,24 @@ timeline values complete. Applications normally tick it once per frame. At shutd
 The backend does not recycle application allocator entries or descriptor slots; `wait_idle()` remains
 an intentional whole-device drain.
 
+On Linux, pass a pointer to a `gpu::LinuxWindow` as `DeviceDesc::window`. Set `display` and either `wayland_surface`
+or `x11_window`, and keep the structure and native handles alive until device destruction.
+Update `extent` in drawable pixels on the event thread after a resize. Wayland takes the image size from this field.
+X11 uses the surface size reported by Vulkan. SDL3 users can initialize the structure with `gpu::init_linux_window`
+from `<NoGraphicsAPIUtility/sdl3_linux.hpp>`. With VSync disabled, Wayland uses mailbox and X11 uses immediate presentation.
+
 For presentation, `acquire(commands)` returns a swapchain-owned `RenderView` and extent, or an empty frame
 while the drawable extent is zero. Later command buffers in the same submission may also access the image.
 Submit through `submit_and_present(device, desc)`, which always uses queue zero and transitions the image
 back to presentation after all submitted command buffers.
+The acquired view is a color attachment: its semaphore wait and acquire layout transition use color-output stages,
+allowing vertex work to proceed before acquisition completes. Explicit application timeline waits retain their all-command scope.
 Windowed device creation/destruction, drawable queries, acquire, and presentation stay on the native
 message-pump thread; other work follows the threading rules above. Binary WSI semaphores remain private, while
 `VK_KHR_swapchain_maintenance1` present fences support safe reuse and swapchain replacement without
 draining unrelated queue work.
+Core presentation reuses an image's render-finished semaphore after that image is acquired again. Its
+resize/shutdown path uses device idle and has no maintenance present-completion fence.
 
 `DeviceDesc::swapchain_color_space` defaults to `ColorSpace::srgb`. Windowed devices enable
 `VK_EXT_swapchain_colorspace` when advertised, including devices starting in SDR. Extended output

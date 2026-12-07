@@ -17,6 +17,7 @@
 - Perform error checks as early as possible. Check application initialization, resource loading, and Vulkan object creation immediately. Avoid error checking after initialization; normal code should not fail.
 - Treat the library as a low-level, thin wrapper, not as a validation layer. Validate only inputs and state whose misuse could make the wrapper itself crash.
   Document those preconditions and enforce programmer errors with asserts.
+- Do not expose callbacks for GPU submission or completion. Applications sequence work through explicit calls and timeline waits.
 - Data and parameters passed directly from the user to Vulkan are the user's responsibility. Do not duplicate Vulkan validation or maintain shadow state
   solely to validate them; users should enable the Vulkan validation layer during development.
 - NoGraphicsAPI resource destruction is immediate. In applications, examples, and tests, destroy resources only after no recorded or executing GPU frame
@@ -52,7 +53,10 @@
 - Keep each shader source file's CPU-shared declarations in its own matching shared header. Keep shader-specific root data and constants in that header;
   put types used by multiple shader files in a neutral common header.
 - Use shared (CPU/GPU) data headers for structs, enums, and constants. Do not put arbitrary C/C++ code in them behind `#if !defined(__SLANG__)` blocks.
+- NEVER read struct fields or other data from GPU memory on the CPU, including CPU-mapped allocations, except for explicit readback after GPU completion.
+  Prepare, inspect and modify data in cached CPU memory, then write it to GPU memory. Treat upload and descriptor mappings as write-only, including in examples and tests.
 - Always review code for performance issues before considering work complete.
+- Fix the demonstrated root cause of correctness failures. Do not use blanket resource retention, synchronization or other global overhead to silence diagnostics.
 - Line length is 160 characters. Please don't chop expressions to multiple lines if not needed.
 
 # Documentation Guidelines

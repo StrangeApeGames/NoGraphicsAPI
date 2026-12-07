@@ -8,16 +8,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-static_assert(sizeof(ShaderAbiData) == 80 && sizeof(ShaderAbiRoot) == 96);
-static_assert(offsetof(ShaderAbiRoot, vector) == 4 && offsetof(ShaderAbiRoot, color) == 16);
-static_assert(offsetof(ShaderAbiRoot, output) == 32 && offsetof(ShaderAbiRoot, matrix) == 40 && offsetof(ShaderAbiRoot, sampled) == 80);
+static_assert(sizeof(ShaderAbiData) == 80 && sizeof(ShaderAbiRoot) == 128);
+static_assert(offsetof(ShaderAbiRoot, vector) == 16 && offsetof(ShaderAbiRoot, color) == 32);
+static_assert(offsetof(ShaderAbiRoot, output) == 48 && offsetof(ShaderAbiRoot, matrix) == 64 && offsetof(ShaderAbiRoot, sampled) == 112);
 
 // Vulkan guarantees 4,000 sampler descriptors plus its reserved heap range.
 constexpr uint32 sampler_count = 4000;
 
 static bool test_shader_abi(gpu::Device* device)
 {
-    gpu::Span<byte> code = load_test_shader(NOGRAPHICSAPI_SHADER_ABI_PATH);
+    gpu::Span<byte> code = read_shader(NOGRAPHICSAPI_SHADER_ABI_PATH);
     if (!code.data) return false;
     gpu::PSO* pso = gpu::create_compute_pso(device, {.code = {code.data, code.size}, .entry_point = "computeMain",
         .threadgroup_size = {.x = shader_abi_thread_count, .y = 1, .z = 1}});
@@ -28,23 +28,42 @@ static bool test_shader_abi(gpu::Device* device)
     const uint64 stride = (placement.size + placement.align - 1) / placement.align * placement.align;
     const gpu::TextureHeap texture_heap = gpu::create_texture_heap(device, stride * shader_abi_thread_count);
     gpu::Texture* textures[shader_abi_thread_count]{};
-    gpu::TextureDescriptorHeap* views = gpu::create_texture_descriptor_heap(device, shader_abi_thread_count);
+    gpu::TextureDescriptorHeap* views = gpu::create_texture_descriptor_heap(device, shader_abi_thread_count + 1);
+    gpu::TextureDescriptorHeap* source_views = gpu::create_texture_descriptor_heap(device, shader_abi_thread_count);
+    gpu::SamplerDescriptorHeap* source_samplers = gpu::create_sampler_descriptor_heap(device, shader_abi_thread_count);
     gpu::SamplerDescriptorHeap* samplers = gpu::create_sampler_descriptor_heap(device, sampler_count);
-    const gpu::GpuHeap upload = gpu::create_gpu_heap(device, 128);
+    const gpu::GpuHeap upload = gpu::create_gpu_heap(device, 256 + sizeof(ShaderAbiRoot));
     const gpu::GpuHeap output = gpu::create_gpu_heap(device, 1024, gpu::MemoryType::gpu_only);
     const gpu::GpuHeap readback = gpu::create_gpu_heap(device, 1024, gpu::MemoryType::readback);
     gpu::CommandPool* pool = gpu::create_command_pool(device);
     gpu::CommandBuffer* commands = gpu::begin_commands(pool);
     for (uint32 i = 0; i != shader_abi_thread_count; ++i)
     {
-        textures[i] = gpu::create_texture(commands, desc, texture_heap, stride * i);
+        textures[i] = gpu::create_texture(device, desc, texture_heap, stride * i);
         if (!textures[i]) return false;
-        gpu::write_texture_descriptor(views, i, textures[i], gpu::TextureDescriptorType::sampled);
-        gpu::write_sampler_descriptor(samplers, sampler_count - shader_abi_thread_count + i,
+        gpu::initialize_texture(commands, textures[i]);
+        gpu::write_texture_descriptor(source_views, i, textures[i], gpu::TextureDescriptorType::sampled);
+        gpu::write_sampler_descriptor(source_samplers, i,
             {.min_filter = gpu::Filter::nearest, .mag_filter = gpu::Filter::nearest,
              .address_u = (i & 1) ? gpu::AddressMode::repeat : gpu::AddressMode::clamp_to_edge});
         for (uint32 component = 0; component != 8; ++component) upload.range.cpu[i * 8 + component] = byte(17 * i + component + 1);
     }
+    // GPU sampling checks cross-heap copies, overlapping moves in both directions and overwrites of copied source slots.
+    gpu::copy_texture_descriptors(source_views, 0, views, 0, shader_abi_thread_count);
+    gpu::copy_sampler_descriptors(source_samplers, 0, samplers, sampler_count - shader_abi_thread_count, shader_abi_thread_count);
+    gpu::copy_texture_descriptors(views, 0, views, 1, shader_abi_thread_count);
+    gpu::copy_texture_descriptors(views, 1, views, 0, shader_abi_thread_count);
+    gpu::copy_sampler_descriptors(samplers, sampler_count - shader_abi_thread_count,
+        samplers, sampler_count - shader_abi_thread_count - 1, shader_abi_thread_count);
+    gpu::copy_sampler_descriptors(samplers, sampler_count - shader_abi_thread_count - 1,
+        samplers, sampler_count - shader_abi_thread_count, shader_abi_thread_count);
+    for (uint32 i = 0; i != shader_abi_thread_count; ++i)
+    {
+        gpu::write_texture_descriptor(source_views, i, textures[0], gpu::TextureDescriptorType::sampled);
+        gpu::write_sampler_descriptor(source_samplers, i, {});
+    }
+    gpu::destroy_texture_descriptor_heap(source_views);
+    gpu::destroy_sampler_descriptor_heap(source_samplers);
     gpu::TimelineSemaphore* timeline = gpu::create_timeline_semaphore(device);
     if (!timeline) return false;
     ShaderAbiRoot root{
@@ -62,8 +81,8 @@ static bool test_shader_abi(gpu::Device* device)
     gpu::set_texture_descriptor_heap(commands, views);
     gpu::set_sampler_descriptor_heap(commands, samplers);
     gpu::bind_pso(commands, pso);
-    memcpy(upload.range.cpu + 32, &root, sizeof(root));
-    gpu::dispatch(commands, upload.range.gpu + 32, {.x = 1, .y = 1, .z = 1});
+    memcpy(upload.range.cpu + 256, &root, sizeof(root));
+    gpu::dispatch(commands, upload.range.gpu + 256, {.x = 1, .y = 1, .z = 1});
     gpu::barrier(commands, gpu::Stage::compute, gpu::Access::shader_write, gpu::Stage::transfer, gpu::Access::transfer_read);
     gpu::copy_memory(commands, gpu::gpu_range(output), gpu::gpu_range(readback));
     gpu::end_commands(commands);
@@ -74,12 +93,15 @@ static bool test_shader_abi(gpu::Device* device)
     const float4* sampled = reinterpret_cast<const float4*>(readback.range.cpu + 512);
     for (uint32 i = 0; i != shader_abi_thread_count; ++i)
     {
-        valid &= values[i].scalar == root.scalar && memcmp(&values[i].vector, &root.vector, sizeof(root.vector)) == 0;
-        valid &= memcmp(&values[i].color, &root.color, sizeof(root.color)) == 0 && memcmp(&values[i].matrix, &root.matrix, sizeof(root.matrix)) == 0;
+        valid &= values[i].scalar == root.scalar && memcmp(&values[i].vector, &root.vector, sizeof(values[i].vector)) == 0;
+        valid &= memcmp(&values[i].color, &root.color, sizeof(root.color)) == 0;
         for (uint32 row = 0; row != 3; ++row)
+        {
+            valid &= memcmp(&values[i].matrix[row], &root.matrix[row], sizeof(float3)) == 0;
             valid &= values[i].transformed[row] == root.matrix[row][0] * 2 + root.matrix[row][1] * 3 + root.matrix[row][2] * 5;
+        }
         for (uint32 component = 0; component != 4; ++component)
-            valid &= fabsf(sampled[i][component] - float(upload.range.cpu[i * 8 + ((i & 1) ? 0 : 4) + component]) / 255.0f) < 0.00001f;
+            valid &= fabsf(sampled[i][component] - float(byte(17 * i + ((i & 1) ? 0 : 4) + component + 1)) / 255.0f) < 0.00001f;
     }
     gpu::destroy_command_pool(pool);
     gpu::destroy_timeline_semaphore(timeline);

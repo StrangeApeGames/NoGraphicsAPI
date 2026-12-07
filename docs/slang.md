@@ -1,6 +1,6 @@
 # Shared Slang shader contract
 
-NoGraphicsAPI shaders share C-compatible root structures, real 64-bit GPU pointers, and separate
+NoGraphicsAPI shaders share aligned root structures, real 64-bit GPU pointers, and separate
 texture/sampler index namespaces across Vulkan and Metal 4. Include
 `<NoGraphicsAPI/shader.slang>` for the target ABI and
 `<NoGraphicsAPIUtility/shader_types.h>` in CPU/GPU shared data headers.
@@ -24,14 +24,15 @@ nonuniform annotations. See [Metal implementation](metal-support.md) for texture
 ## Root and pointer layout
 
 Define each root once in the shader's matching shared header. All draw and dispatch variants take
-a 16-byte-aligned GPU pointer to that structure, or `nullptr` for rootless shaders. No allocation or
+a GPU pointer aligned to `DeviceCaps::root_alignment`, or `nullptr` for rootless shaders. No allocation or
 root copy happens inside the graphics API. The root and its referenced data must stay valid until
 their consuming submissions finish. For CPU-provided values that differ between commands, allocate separate records.
 
 For transient CPU-written roots, use `BumpAllocator` over mapped frame storage:
 
 ```cpp
-const gpu::GpuCpuRange<ExampleRoot> root = frame_data.allocate<ExampleRoot>();
+gpu::BumpAllocator frame_data(mapped_frame, gpu::get_device_caps(device).root_alignment);
+const gpu::GpuCpuRange<ExampleRoot> root = frame_data.allocate_root<ExampleRoot>();
 *root.cpu = {.vertices = vertices.gpu, .texture_index = texture_index};
 gpu::dispatch(commands, root.gpu, {.x = groups, .y = 1, .z = 1});
 ```
@@ -50,32 +51,42 @@ additional pointers inside the root can be selected by GPU work.
 
 | Target | Root | Texture namespace | Sampler namespace |
 | --- | --- | --- | --- |
-| Vulkan | Uniform buffer at binding 0, mapped to the 64-bit address in push data | Native resource descriptor heap | Native sampler descriptor heap |
-| Metal | `StructuredBuffer<T>` at buffer 0, preserving C layout | One 64-bit pool base at buffer 1 | Typed sampler entries at buffer 2 |
-| Vulkan [compatible tier](vulkan-support.md#compatible-tier) | A pointer read from the 64-bit address in a push constant | Sampled and storage image arrays at set 0, bindings 0 and 1 | Sampler array at set 0, binding 2 |
+| Vulkan descriptor heap | Uniform buffer at binding 0, mapped to the 64-bit address in push data | Native resource descriptor heap | Native sampler descriptor heap |
+| Vulkan descriptor buffer | Typed GPU pointer in eight bytes of push constants, loaded with the declared root alignment | Sampled/storage arrays at sets 1/2, binding 0 | Sampler array at set 3, binding 0 |
+| Vulkan compatible (`NOGRAPHICSAPI_COMPATIBLE`) | Typed GPU pointer in eight bytes of push constants | Sampled/storage arrays at set 0, bindings 0/1 (`shader_compatible.slang`) | Sampler array at set 0, binding 2 |
+| Metal | `ConstantBuffer<T>` at buffer 0 in the `constant` address space | 64-bit texture-pool base at buffer 1 | Typed sampler entries at buffer 2 |
 
-`GPU_ROOT` preserves the shared C++ layout, including vectors, matrices and pointers, without adding
-backend fields. Plain Metal `ConstantBuffer<Type>` can use different alignment.
+Metal 4 selects textures using `baseResourceID + index`.
 
-The optional third argument declares the root address alignment in bytes; it defaults to four:
+Roots share a constant-buffer layout on both targets:
+
+- Keep the root layout and total byte size 16-byte aligned. Each bound address must also meet the device's root alignment.
+- Align 32-bit two-component vectors to eight bytes and four-component vectors to 16 bytes.
+  Scalars and pointers use their natural alignment. Add explicit padding to the shared C++/Slang declaration.
+- Use `float4`/`uint4` instead of three-component root vectors. Inline row-major matrices have four columns
+  (`float3x4` or `float4x4`). Arrays use the native element stride, including four bytes for `uint32` arrays.
+- Embedded structs follow the same rules. Reference ordinary packed data through pointers instead.
+
+This contract applies only to roots. Pointed-to data keeps C POD layout, including packed `float3`,
+`float3x3`, and arrays; pointers inside a Metal constant root still address ordinary `device` storage.
+Root contents must remain unchanged during their shader use. GPU writes before the next use are supported
+with the barriers described above, including rewriting the same root address between dispatches.
+
+The optional third argument declares the root address alignment in bytes; it defaults to 16:
 
 ```slang
 GPU_ROOT(ExampleRoot, root, 16);
 ```
 
-Use a power of two at least four and satisfy both that promise and the type's natural alignment.
-This does not change field offsets or allocate memory. The draw/dispatch API still requires a
-16-byte-aligned root address, so its callers can specify 16 explicitly.
+Declare a power of two supported by the actual address. The shared ABI guarantees at least 16 bytes.
+Metal uses an inline property returning the constant-buffer binding and applies `__builtin_assume` to its pointer.
+It does not materialize a per-invocation value copy of the root. Vulkan's uniform-buffer binding is unchanged.
+Neither backend allocates or copies root storage; all stages consume the application's GPU address directly.
 
-Vulkan uses a uniform-buffer binding; the alignment argument does not change its code generation.
-
-Metal keeps an ordinary typed load for the two-argument default; explicit alignment hints use
-`__builtin_assume` on the generated packed storage pointer.
-The root remains in the `device` address space. `constant` can enable uniform-register preloading,
-but Slang's `ConstantBuffer` lowering currently changes the shared vector/matrix layout, including
-when `ScalarDataLayout` is requested. The alignment hint preserves that layout; it does not request
-constant-address-space access or guarantee vector loads. Source generation is checked with Slang
-2026.18.2; native root-data and ABI tests pass on M3 Max. No Metal performance gain is claimed.
+On macOS, `tools/check_root_layouts.py` scans `GPU_ROOT` declarations and checks every field, nested field,
+and array stride using compiled C++, SPIR-V reflection, and native Metal compiler assertions. Pass shader/header
+directories, `--include` paths, `--slang /path/to/slangc`, and `--output build/root-layouts`. Use this after editing roots;
+16-byte total size alone cannot detect incompatible field offsets.
 
 Recompile Vulkan shaders when adopting this ABI: the push payload is now eight bytes, not the root
 structure itself. The binding uses `VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT`; no buffer descriptor is allocated.
@@ -92,34 +103,61 @@ This applies to default and explicit viewports; shaders need no Y-flip helper or
 
 ## Build and stage artifacts
 
-Vulkan requires Slang 2026.14.1+ and SPIRV-Tools 2026.3+. Metal is verified with stock Slang 2026.18.2,
-Xcode's Metal 4 compiler, and macOS/iOS 26+. No Slang fork or generated-source rewriting is required.
-Both targets use `-matrix-layout-row-major`; Vulkan additionally requires `-fvk-use-c-layout`.
+Use `NoGraphicsAPI_compile_slang` with either `add_subdirectory(NoGraphicsAPI)` or the installed
+`find_package(NoGraphicsAPI CONFIG REQUIRED)` package. It is available without enabling examples or tests.
 
-```sh
-slangc shader.slang -target spirv -profile spirv_1_5 -emit-spirv-directly \
-  -fvk-use-entrypoint-name -fvk-use-c-layout -matrix-layout-row-major \
-  -capability spvDescriptorHeapEXT -entry computeMain -stage compute -o shader.comp.spv
-spirv-val --target-env vulkan1.4 --scalar-block-layout shader.comp.spv
-
-slangc shader.slang -target metal -DNOGRAPHICSAPI_METAL -matrix-layout-row-major \
-  -entry computeMain -stage compute -o shader.comp.metal
-xcrun -sdk macosx metal -std=metal4.0 -c shader.comp.metal -o shader.comp.air
-xcrun -sdk macosx metallib shader.comp.air -o shader.comp.metallib
+```cmake
+find_package(NoGraphicsAPI CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE NoGraphicsAPI::NoGraphicsAPI)
+set(program "${CMAKE_CURRENT_BINARY_DIR}/shader.comp.${NOGRAPHICSAPI_SHADER_EXTENSION}")
+NoGraphicsAPI_compile_slang("${program}" shader.slang computeMain compute)
+target_sources(my_app PRIVATE "${program}")
 ```
 
-For iOS 26 device libraries, use `-sdk iphoneos` in both Xcode commands and add
-`-target air64-apple-ios26.0` to the `metal` command. Shared sources and shader metadata stay the same;
-the resulting metallib is specific to its target platform.
+The helper tracks included files and accepts `INCLUDE_DIRECTORIES`, `DEFINES`, `OPTIONS` (additional Slang flags),
+and `DEPENDS` (for generated inputs). Build the application normally; shader variants need no separate targets.
+Stage the resulting artifact with the application's other assets.
+When independent executables share an artifact, give it one `add_custom_target(shaders DEPENDS "${program}")`
+and make each executable depend on that target with `add_dependencies`; this prevents concurrent writes in parallel MSBuild builds.
 
-Task and mesh Vulkan stages also require `spvMeshShadingEXT`. Entry names are preserved on both
-targets. Assign whole vertex structs to mesh outputs; Metal does not accept field-wise output writes.
+Vulkan produces one `.shader` package containing native descriptor-heap and descriptor-buffer SPIR-V.
+Both are compiled offline from the same source and validated. This still performs two internal compilations;
+it preserves native shader performance without application-side variants, GPU detection, or shader changes.
+PSO creation selects a borrowed span from the package, without allocation, compilation, or translation.
 
-`ShaderStage` carries bytes, an entry name, and compiled threadgroup size. Apple devices accept
-precompiled metallib; Vulkan accepts SPIR-V. Debug builds assert the expected artifact header.
-On Metal, compute, task and mesh `threadgroup_size` must match `numthreads`; use the same shared
-constant at shader and PSO call sites. Vulkan reads the dimensions from SPIR-V. Shader compilation
-belongs to the build system; the API performs no runtime SPIR-V translation. The library has no built-in shader programs; `shader.slang` supplies helpers for application shaders.
+Load the artifact using ordinary file or asset I/O and pass its bytes in `ShaderStage::code`:
+
+```cpp
+gpu::PSO* pso = gpu::create_compute_pso(device, {.code = shader_bytes, .entry_point = "computeMain"});
+```
+
+Vulkan package storage must be four-byte aligned. Raw native-heap SPIR-V remains accepted on native-heap
+devices; use the package for portable deployment. No application descriptor-set or pipeline-layout declarations
+are needed. The descriptor-buffer backend uses private layouts without descriptor-set allocation, updates, or binds.
+
+For build systems other than CMake, the same compiler is available as a command or Python function:
+
+```sh
+python NoGraphicsAPI/tools/compile_shader.py shader.slang -o shader.comp.shader \
+  --entry computeMain --stage compute -- \
+  -INoGraphicsAPI/include -INoGraphicsAPI/utility/include
+```
+
+Use `--slang`, `--spirv-val`, `--debug-level`, and `--depfile` as needed. Optional `--opt-config` and
+`--spirv-opt` apply additional SPIRV-Tools passes to both variants. Failed compilation or validation preserves
+the previous package. The installed script is beside `NoGraphicsAPIConfig.cmake`; installed headers share one
+include directory. Vulkan requires Python 3.9+, Slang 2026.14.1+, and SPIRV-Tools 2026.3+ at shader build time.
+Linking the library or loading precompiled packages needs none of these compiler tools.
+
+On Apple platforms the CMake helper produces a `.metallib` using stock Slang 2026.18.2+ and Xcode 26+.
+Compile Metal 4.0 libraries for macOS or iOS 26+; each metallib is specific to its target platform.
+On Metal, compute, task, and mesh `threadgroup_size` must match `numthreads`; use the same shared constant
+at shader and PSO call sites. Vulkan reads those dimensions from SPIR-V.
+
+Both targets use row-major matrices; Vulkan additionally uses C-compatible layout. Entry names are preserved,
+and the helper enables the Vulkan mesh capability for task and mesh stages. Assign whole vertex structs to
+mesh outputs; Metal does not accept field-wise output writes. The library has no built-in shader programs;
+`shader.slang` supplies helpers for application shaders.
 
 ## References
 

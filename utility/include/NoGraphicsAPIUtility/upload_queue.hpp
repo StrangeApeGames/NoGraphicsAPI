@@ -44,7 +44,7 @@ public:
     // Source covers one complete region, including pitch padding, and must fit capacity. The region follows copy_memory_to_texture's requirements.
     void upload_texture(Texture* destination, ByteSpan source, const TextureCopyDesc& copy = {}) noexcept;
 
-    // Reserves byte_size (1..capacity), then invokes callback(commands, staging) synchronously with 16-byte-aligned CPU/GPU addresses.
+    // Reserves byte_size (1..capacity), then invokes callback(commands, staging) synchronously. The GPU address satisfies DeviceCaps::root_alignment.
     // Requires a general or compute queue. Fill staging and record compute work; the reservation remains occupied until submission completes.
     // The callback must not mutate the uploader or end/submit/retain its command buffer. Staging cannot be used by later submissions.
     // Bind required pipeline/heaps and record dependencies between dispatches inside the callback.
@@ -61,6 +61,10 @@ public:
     void write_timestamp(uint64* cpu_destination) noexcept;
     // Returns the latest upload completion point, borrowing this uploader's semaphore. Other queues can consume it through SubmitDesc::waits.
     TimelinePoint flush() noexcept;
+    // Optional synchronous submission handoff. The callback must submit the batch exactly once before returning,
+    // using the supplied queue and completion point. It must not access this uploader. Change only with exclusive ownership.
+    using SubmitCallback = void (*)(void* context, Device* device, CommandBuffer* commands, TimelinePoint completion, uint32 queue_index) noexcept;
+    void set_submit_callback(SubmitCallback callback, void* context = nullptr) noexcept;
     void wait() noexcept;
     // Retrieves timestamps and reclaims completed batches without waiting or flushing pending uploads. wait() also reclaims all batches.
     void reclaim() noexcept;
@@ -100,11 +104,13 @@ private:
         uint64 submissions = 0;
         uint64 waits = 0;
         uint64 peak_bytes = 0;
+        SubmitCallback submit_callback = nullptr;
+        void* submit_context = nullptr;
     };
 
     CommandBuffer* begin() noexcept;
     void wait_oldest() noexcept;
-    GpuCpuRange<byte> reserve(uint64 byte_size) noexcept;
+    GpuCpuRange<byte> reserve(uint64 byte_size, uint64 gpu_alignment = alignment) noexcept;
     GpuCpuRange<byte> begin_compute(uint64 byte_size) noexcept;
     void end_compute() noexcept;
 

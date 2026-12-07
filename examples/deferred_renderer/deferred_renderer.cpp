@@ -62,16 +62,16 @@ void recreate_gbuffer(CommandBuffer* commands, TextureAllocator& texture_allocat
                      uint32 width, uint32 height) noexcept
 {
     gbuffer = {
-        .albedo = texture_allocator.allocate(commands, {
+        .albedo = texture_allocator.allocate({
             .extent = {.x = width, .y = height, .z = 1},
             .usage = TextureUsage::sampled | TextureUsage::color_attachment,
         }),
-        .normal_roughness = texture_allocator.allocate(commands, {
+        .normal_roughness = texture_allocator.allocate({
             .extent = {.x = width, .y = height, .z = 1},
             .format = Format::rgba16_float,
             .usage = TextureUsage::sampled | TextureUsage::color_attachment,
         }),
-        .depth = texture_allocator.allocate(commands, {
+        .depth = texture_allocator.allocate({
             .extent = {.x = width, .y = height, .z = 1},
             .format = Format::d32_float,
             .usage = TextureUsage::sampled | TextureUsage::depth_stencil_attachment,
@@ -80,6 +80,9 @@ void recreate_gbuffer(CommandBuffer* commands, TextureAllocator& texture_allocat
         .height = height,
     };
 
+    initialize_texture(commands, gbuffer.albedo.texture);
+    initialize_texture(commands, gbuffer.normal_roughness.texture);
+    initialize_texture(commands, gbuffer.depth.texture);
     gbuffer.albedo_render_view = create_render_view(gbuffer.albedo.texture);
     gbuffer.normal_roughness_render_view = create_render_view(gbuffer.normal_roughness.texture);
     gbuffer.depth_render_view = create_render_view(gbuffer.depth.texture);
@@ -165,11 +168,11 @@ int main()
     printf("Using %s\n", caps.device_name);
 
     // Shaders
-    const Span<byte> simulation_code = read_shader(NOGRAPHICSAPI_SIMULATION_COMPUTE_SHADER_PATH);
-    const Span<byte> gbuffer_mesh_code = read_shader(NOGRAPHICSAPI_GBUFFER_MESH_SHADER_PATH);
-    const Span<byte> gbuffer_fragment_code = read_shader(NOGRAPHICSAPI_GBUFFER_FRAGMENT_SHADER_PATH);
-    const Span<byte> deferred_vertex_code = read_shader(NOGRAPHICSAPI_DEFERRED_VERTEX_SHADER_PATH);
-    const Span<byte> deferred_fragment_code = read_shader(NOGRAPHICSAPI_DEFERRED_FRAGMENT_SHADER_PATH);
+    const gpu::Span<byte> simulation_code = read_shader(NOGRAPHICSAPI_SIMULATION_COMPUTE_SHADER_PATH);
+    const gpu::Span<byte> gbuffer_mesh_code = read_shader(NOGRAPHICSAPI_GBUFFER_MESH_SHADER_PATH);
+    const gpu::Span<byte> gbuffer_fragment_code = read_shader(NOGRAPHICSAPI_GBUFFER_FRAGMENT_SHADER_PATH);
+    const gpu::Span<byte> deferred_vertex_code = read_shader(NOGRAPHICSAPI_DEFERRED_VERTEX_SHADER_PATH);
+    const gpu::Span<byte> deferred_fragment_code = read_shader(NOGRAPHICSAPI_DEFERRED_FRAGMENT_SHADER_PATH);
     PSO* simulation_pso = create_compute_pso(device, {
         .code = {simulation_code.data, simulation_code.size}, .entry_point = "computeMain",
         .threadgroup_size = {.x = simulation_thread_count, .y = 1, .z = 1},
@@ -243,7 +246,7 @@ int main()
         }
         delete_queue.tick();
 
-        BumpAllocator frame_data(frame_ranges[latest_completion.value % frames_in_flight]);
+        BumpAllocator frame_data(frame_ranges[latest_completion.value % frames_in_flight], get_device_caps(device).root_alignment);
         CommandPool* command_pool = command_pools[latest_completion.value % frames_in_flight];
         reset_command_pool(command_pool);
         CommandBuffer* commands = begin_commands(command_pool);
@@ -276,7 +279,7 @@ int main()
             Stage::compute,  Access::shader_read | Access::shader_write);
 
         bind_pso(commands, simulation_pso);
-        const GpuCpuRange<SimulationRoot> simulation_root = frame_data.allocate<SimulationRoot>();
+        const GpuCpuRange<SimulationRoot> simulation_root = frame_data.allocate_root<SimulationRoot>();
         *simulation_root.cpu = {
             .objects = object_allocation.gpu,
             .delta_seconds = delta_seconds,
@@ -314,7 +317,7 @@ int main()
         projection.rows[1].y = -projection.rows[1].y;
         rotation_angle += cube_rotation_speed * delta_seconds;
 
-        const GpuCpuRange<GBufferRoot> gbuffer_root = frame_data.allocate<GBufferRoot>();
+        const GpuCpuRange<GBufferRoot> gbuffer_root = frame_data.allocate_root<GBufferRoot>();
         *gbuffer_root.cpu = {
             .objects = object_allocation.gpu,
             .view_projection = projection * view,
@@ -342,7 +345,7 @@ int main()
 
         bind_pso(commands, deferred_lighting_pso);
 
-        const GpuCpuRange<DeferredLightingRoot> deferred_lighting_root = frame_data.allocate<DeferredLightingRoot>();
+        const GpuCpuRange<DeferredLightingRoot> deferred_lighting_root = frame_data.allocate_root<DeferredLightingRoot>();
         *deferred_lighting_root.cpu = {
             .camera_position = math::to_float4(camera_position, 1.0f),
             .ray_center = math::to_float4(view_forward),

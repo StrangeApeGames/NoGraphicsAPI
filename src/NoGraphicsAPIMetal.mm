@@ -1,6 +1,10 @@
 #include <NoGraphicsAPI/NoGraphicsAPI.hpp>
+#include "BufferAddressMap.hpp"
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
+#import <CoreGraphics/CoreGraphics.h>
+#include <TargetConditionals.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <assert.h>
@@ -20,6 +24,9 @@ namespace
 thread_local ErrorCallback error_callback = nullptr;
 
 constexpr MTLRenderStages render_stages = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
+constexpr MTLStages compute_stages = MTLStageDispatch | MTLStageBlit;
+constexpr MTLStages barrier_destinations[] = {MTLStageVertex, MTLStageFragment, MTLStageTile, MTLStageObject,
+                                            MTLStageMesh, MTLStageDispatch, MTLStageBlit, MTLStageAccelerationStructure};
 
 uint64 align_up(uint64 value, uint64 alignment) { return (value + alignment - 1) / alignment * alignment; }
 bool has_usage(TextureUsage usage, TextureUsage bit) { return (static_cast<uint32>(usage) & static_cast<uint32>(bit)) != 0; }
@@ -33,6 +40,7 @@ MTLStages barrier_stages(Stage stages, bool source)
     MTLStages result = 0;
     // Preserve Vulkan's logical execution scopes without joining its alternative graphics/compute branches.
     if (mask & static_cast<uint64>(Stage::indirect)) result |= geometry | MTLStageDispatch | (source ? 0 : raster);
+    if (mask & static_cast<uint64>(Stage::dispatch_indirect)) result |= MTLStageDispatch;
     if (mask & static_cast<uint64>(Stage::index_input | Stage::vertex)) result |= MTLStageVertex | (source ? 0 : raster);
     if (mask & static_cast<uint64>(Stage::task)) result |= MTLStageObject | (source ? 0 : MTLStageMesh | raster);
     if (mask & static_cast<uint64>(Stage::mesh)) result |= MTLStageMesh | (source ? MTLStageObject : raster);
@@ -153,19 +161,12 @@ void set_error_callback(ErrorCallback callback) noexcept
     error_callback = callback;
 }
 
-struct BufferRecord
-{
-    uint64 base = 0;
-    uint64 size = 0;
-    uint64 buffer = 0;
-};
-
 struct GpuHeapOwner
 {
     Device* device = nullptr;
     id<MTLHeap> heap = nil;
     id<MTLBuffer> buffer = nil;
-    BufferRecord* record = nullptr;
+    detail::BufferRecord* record = nullptr;
 };
 
 struct TextureHeapOwner
@@ -243,6 +244,12 @@ struct NativeCommandBuffer
     NativeCommandBuffer* next = nullptr;
 };
 
+struct PendingBarriers
+{
+    MTLStages execution[8]{};
+    MTLStages memory[8]{};
+};
+
 struct CommandBuffer
 {
     Device* device = nullptr;
@@ -255,6 +262,11 @@ struct CommandBuffer
     id<MTL4ArgumentTable> arguments = nil;
     id<MTL4ComputeCommandEncoder> compute = nil;
     id<MTL4RenderCommandEncoder> render = nil;
+    PendingBarriers barriers{};
+    PendingBarriers compute_publications{};
+    MTLStages compute_waits[2]{};
+    MTLStages compute_visibility[2]{};
+    bool barriers_pending = false;
     MTL4RenderPassDescriptor* pass = nil;
     TimestampSlot* timestamps = nullptr;
     uint32 timestamp_count = 0;
@@ -309,18 +321,20 @@ struct Device
     Queue* queues = nullptr;
     id<MTL4Compiler> compiler = nil;
     id<MTLResidencySet> residency = nil;
+    id<MTLCommandQueue> presentation_queue = nil;
+    id<MTLEvent> presentation_ready = nil;
+    id<MTLEvent> presentation_done = nil;
     CAMetalLayer* layer = nil;
+    bool display_sync = true;
+    double present_interval = 0.0;
+    bool display_link_drawable = false;
     id<CAMetalDrawable> drawable = nil;
     CommandBuffer* acquired = nullptr;
     RenderView drawable_view = {};
     DeviceCaps caps = {};
     char name[256] = {};
     os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
-    BufferRecord buffer_records[64] = {};
-    alignas(64) uint64 buffer_snapshots[4096] = {};
-    uint64 buffer_snapshot = 0;
-    uint64 occupied_buffers = 0;
-    uint32 buffer_cursor = 1;
+    detail::BufferAddressMap buffer_map = {};
     CounterPage* counter_pages = nullptr;
     uint32 counter_page_count = 0;
     uint32 timestamp_query_count = 0;
@@ -472,12 +486,44 @@ CommandBuffer* create_context(CommandPool* pool)
 
 id<MTLDepthStencilState> depth_state(CommandPool* pool, const DepthStencilState& state);
 
+void accumulate_barrier(PendingBarriers& barriers, MTLStages source, MTLStages destination, MTL4VisibilityOptions visibility)
+{
+    for (uint32 i = 0; i < 8; ++i)
+    {
+        if (!(destination & barrier_destinations[i])) continue;
+        if (visibility)
+        {
+            barriers.memory[i] |= source;
+            barriers.execution[i] &= ~source;
+        }
+        else barriers.execution[i] |= source & ~barriers.memory[i];
+    }
+}
+
 void end_compute(CommandBuffer* commands)
 {
-    if (!commands->compute) return;
-    [commands->compute endEncoding];
-    [commands->compute release];
-    commands->compute = nil;
+    if (commands->compute)
+    {
+        // Keep intra-pass dependencies at their original positions; merge queue publications at the encoder boundary.
+        for (uint32 memory = 0; memory < 2; ++memory)
+        {
+            MTLStages* sources = memory ? commands->compute_publications.memory : commands->compute_publications.execution;
+            for (uint32 i = 0; i < 8; ++i)
+            {
+                const MTLStages source = sources[i];
+                if (!source) continue;
+                MTLStages destination = barrier_destinations[i];
+                for (uint32 j = i + 1; j < 8; ++j)
+                    if (sources[j] == source) { destination |= barrier_destinations[j]; sources[j] = 0; }
+                [commands->compute barrierAfterStages:source beforeQueueStages:destination
+                    visibilityOptions:memory ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone];
+            }
+        }
+        commands->compute_publications = {};
+        [commands->compute endEncoding];
+        [commands->compute release];
+        commands->compute = nil;
+    }
 }
 
 id<MTL4CommandBuffer> native_commands(CommandBuffer* commands)
@@ -495,128 +541,95 @@ id<MTL4CommandBuffer> native_commands(CommandBuffer* commands)
     return commands->commands;
 }
 
+void compute_queue_wait(CommandBuffer* commands, MTLStages source, MTLStages destination, MTL4VisibilityOptions visibility)
+{
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        const MTLStages stage = i ? MTLStageBlit : MTLStageDispatch;
+        if (!(destination & stage)) continue;
+        const MTLStages missing = source & ~(visibility ? commands->compute_visibility[i] : commands->compute_waits[i]);
+        if (missing) [commands->compute barrierAfterQueueStages:missing beforeStages:stage visibilityOptions:visibility];
+        commands->compute_waits[i] |= source;
+        if (visibility) commands->compute_visibility[i] |= source;
+    }
+}
+
+void flush_barriers(CommandBuffer* commands, id<MTL4CommandEncoder> encoder)
+{
+    if (!commands->barriers_pending) return;
+    for (uint32 i = 0; i < 8; ++i)
+    {
+        for (uint32 memory = 0; memory < 2; ++memory)
+        {
+            const MTLStages source = memory ? commands->barriers.memory[i] : commands->barriers.execution[i];
+            if (!source) continue;
+            const MTLStages destination = barrier_destinations[i];
+            const MTL4VisibilityOptions visibility = memory ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone;
+            if (commands->compute)
+            {
+                compute_queue_wait(commands, source, destination, visibility);
+                accumulate_barrier(commands->compute_publications, source, destination, visibility);
+            }
+            else
+            {
+                [encoder barrierAfterQueueStages:source beforeStages:destination visibilityOptions:visibility];
+                [encoder barrierAfterStages:source beforeQueueStages:destination visibilityOptions:visibility];
+            }
+        }
+    }
+    commands->barriers = {};
+    commands->barriers_pending = false;
+}
+
 id<MTL4ComputeCommandEncoder> compute_encoder(CommandBuffer* commands)
 {
     assert(commands->recording && !commands->render);
     if (!commands->compute)
     {
         commands->compute = [[native_commands(commands) computeCommandEncoder] retain];
+        memset(commands->compute_waits, 0, sizeof(commands->compute_waits));
+        memset(commands->compute_visibility, 0, sizeof(commands->compute_visibility));
+        flush_barriers(commands, commands->compute);
         [commands->compute setArgumentTable:commands->arguments];
         if (commands->pso && commands->pso->compute) [commands->compute setComputePipelineState:commands->pso->compute];
     }
     return commands->compute;
 }
 
-void update_buffer_index(Device* device, BufferRecord* record, bool insert)
-{
-    for (;;)
-    {
-        uint64 previous = __atomic_load_n(&device->buffer_snapshot, __ATOMIC_ACQUIRE);
-        const uint32 start = static_cast<uint32>(previous);
-        uint32 count = static_cast<uint32>(previous >> 32);
-        BufferRecord* snapshot[64];
-        for (uint32 i = 0; i < count; ++i)
-            snapshot[i] = reinterpret_cast<BufferRecord*>(__atomic_load_n(&device->buffer_snapshots[(start + i) & 4095], __ATOMIC_RELAXED));
-        if (insert)
-        {
-            assert(count < 64);
-            const uint64 base = __atomic_load_n(&record->base, __ATOMIC_RELAXED);
-            uint32 index = count++;
-            while (index && __atomic_load_n(&snapshot[index - 1]->base, __ATOMIC_RELAXED) > base)
-            {
-                snapshot[index] = snapshot[index - 1];
-                --index;
-            }
-            snapshot[index] = record;
-        }
-        else
-        {
-            uint32 index = 0;
-            while (index < count && snapshot[index] != record) ++index;
-            assert(index < count);
-            for (; index + 1 < count; ++index) snapshot[index] = snapshot[index + 1];
-            --count;
-        }
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&device->buffer_snapshot, __ATOMIC_RELAXED) != previous) continue;
-        const uint32 ticket = __atomic_fetch_add(&device->buffer_cursor, count ? count : 1, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        for (uint32 i = 0; i < count; ++i)
-            __atomic_store_n(&device->buffer_snapshots[(ticket + i) & 4095], reinterpret_cast<uintptr>(snapshot[i]), __ATOMIC_RELAXED);
-        const uint64 next = (uint64(count) << 32) | ticket;
-        if (__atomic_compare_exchange_n(&device->buffer_snapshot, &previous, next, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
-    }
-}
-
-void register_buffer(Device* device, GpuHeapOwner* owner, uint64 base, uint64 size)
-{
-    uint64 occupied = __atomic_load_n(&device->occupied_buffers, __ATOMIC_RELAXED);
-    for (;;)
-    {
-        assert(occupied != ~uint64{0});
-        const uint32 slot = static_cast<uint32>(__builtin_ctzll(~occupied));
-        if (__atomic_compare_exchange_n(&device->occupied_buffers, &occupied, occupied | (uint64{1} << slot), true,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        {
-            owner->record = &device->buffer_records[slot];
-            break;
-        }
-    }
-    // Observing recycled metadata must also make its preceding removal publication visible.
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&owner->record->base, base, __ATOMIC_RELAXED);
-    __atomic_store_n(&owner->record->size, size, __ATOMIC_RELAXED);
-    __atomic_store_n(&owner->record->buffer, reinterpret_cast<uintptr>(owner->buffer), __ATOMIC_RELAXED);
-    update_buffer_index(device, owner->record, true);
-}
-
-void unregister_buffer(Device* device, GpuHeapOwner* owner)
-{
-    update_buffer_index(device, owner->record, false);
-    __atomic_fetch_and(&device->occupied_buffers, ~(uint64{1} << (owner->record - device->buffer_records)), __ATOMIC_RELEASE);
-}
-
 id<MTLBuffer> resolve_buffer(Device* device, GpuRange range, uint64* offset)
 {
-    const uint64 address = reinterpret_cast<uintptr>(range.gpu);
-    for (;;)
-    {
-        const uint64 snapshot = __atomic_load_n(&device->buffer_snapshot, __ATOMIC_ACQUIRE);
-        const uint32 start = static_cast<uint32>(snapshot);
-        uint32 first = 0;
-        uint32 last = static_cast<uint32>(snapshot >> 32);
-        while (first < last)
-        {
-            const uint32 middle = first + (last - first) / 2;
-            const BufferRecord* record = reinterpret_cast<const BufferRecord*>(
-                __atomic_load_n(&device->buffer_snapshots[(start + middle) & 4095], __ATOMIC_RELAXED));
-            if (__atomic_load_n(&record->base, __ATOMIC_RELAXED) <= address) first = middle + 1;
-            else last = middle;
-        }
-        uint64 base = 0;
-        uint64 size = 0;
-        uint64 buffer = 0;
-        if (first)
-        {
-            const BufferRecord* record = reinterpret_cast<const BufferRecord*>(
-                __atomic_load_n(&device->buffer_snapshots[(start + first - 1) & 4095], __ATOMIC_RELAXED));
-            base = __atomic_load_n(&record->base, __ATOMIC_RELAXED);
-            size = __atomic_load_n(&record->size, __ATOMIC_RELAXED);
-            buffer = __atomic_load_n(&record->buffer, __ATOMIC_RELAXED);
-        }
-        // A stalled reader or writer surviving an entire ring reuse remains the accepted bounded-ring limitation.
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&device->buffer_snapshot, __ATOMIC_RELAXED) != snapshot) continue;
-        assert(first && address >= base && address - base <= size && range.size <= size - (address - base));
-        *offset = address - base;
-        return reinterpret_cast<id<MTLBuffer>>(buffer);
-    }
+    return reinterpret_cast<id<MTLBuffer>>(device->buffer_map.resolve(range, offset));
+}
+
+bool presentation_format_supported(Format format, ColorSpace color_space)
+{
+    if (color_space == ColorSpace::extended_srgb_linear) return format == Format::rgba16_float;
+    return color_space == ColorSpace::srgb && (format == Format::bgra8_unorm || format == Format::bgra8_srgb);
+}
+
+void configure_presentation(CAMetalLayer* layer, Format format, ColorSpace color_space)
+{
+    const bool edr = color_space == ColorSpace::extended_srgb_linear;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(edr ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB);
+    // Rendering threads need not have a run loop to commit implicit layer transactions.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.pixelFormat = pixel_format(format);
+    layer.colorspace = space;
+    CGColorSpaceRelease(space);
+    layer.EDRMetadata = nil;
+    layer.wantsExtendedDynamicRangeContent = edr;
+    [CATransaction commit];
 }
 }
 
 DeviceInit create_device(const DeviceDesc& desc) noexcept
 {
-    if (desc.swapchain_color_space != ColorSpace::srgb)
+#if !TARGET_OS_OSX
+    if (desc.window && !desc.vsync) return {.error = Error::unsupported};
+#endif
+    const Format swapchain_format = desc.swapchain_format == Format::undefined ? Format::bgra8_unorm : desc.swapchain_format;
+    if (!presentation_format_supported(swapchain_format, desc.swapchain_color_space))
     {
         report_error("unsupported swapchain color space", nil);
         return {.error = Error::unsupported};
@@ -680,7 +693,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             destroy_device(device);
             return {.error = Error::driver_error};
         }
-        for (uint32 i = 0; i < device->caps.queue_count; ++i) [device->queues[i].queue addResidencySet:device->residency];
+        for (uint32 i = 0; i < device->caps.queue_count; ++i)
+            [device->queues[i].queue addResidencySet:device->residency];
         device->timestamp_query_count = desc.timestamp_query_count;
         snprintf(device->name, sizeof(device->name), "%s", device->metal.name.UTF8String);
         mach_timebase_info_data_t timebase = {};
@@ -699,14 +713,37 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             .texture_compression_astc = true,
             .storage_input_output16 = true,
             .indirect_mesh_draw = [device->metal supportsFamily:MTLGPUFamilyApple9],
+            .storage_push_constant16 = false,
         };
         if (desc.window)
         {
             device->layer = [(CAMetalLayer*)desc.window retain];
+            device->display_sync = desc.vsync;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
             device->layer.device = device->metal;
-            device->layer.pixelFormat = pixel_format(desc.swapchain_format == Format::undefined ? Format::bgra8_unorm : desc.swapchain_format);
+            configure_presentation(device->layer, swapchain_format, desc.swapchain_color_space);
             device->layer.maximumDrawableCount = desc.desired_swapchain_image_count < 3 ? 2 : 3;
             [device->queues[0].queue addResidencySet:device->layer.residencySet];
+            device->layer.framebufferOnly = YES;
+#if TARGET_OS_OSX
+            device->layer.displaySyncEnabled = desc.vsync;
+            if (desc.steam_overlay_compatibility)
+            {
+                device->layer.framebufferOnly = NO;
+                device->presentation_queue = [device->metal newCommandQueue];
+                device->presentation_ready = [device->metal newEvent];
+                device->presentation_done = [device->metal newEvent];
+                if (!device->presentation_queue || !device->presentation_ready || !device->presentation_done)
+                {
+                    [CATransaction commit];
+                    report_error("presentation queue", nil);
+                    destroy_device(device);
+                    return {.error = Error::driver_error};
+                }
+            }
+#endif
+            [CATransaction commit];
         }
         return {.device = device};
     }
@@ -720,6 +757,9 @@ void destroy_device(Device* device) noexcept
         assert(!device->drawable);
         if (device->layer) [device->queues[0].queue removeResidencySet:device->layer.residencySet];
         [device->drawable release];
+        [device->presentation_queue release];
+        [device->presentation_ready release];
+        [device->presentation_done release];
         [device->layer release];
         for (uint32 i = 0; i < device->caps.queue_count; ++i)
         {
@@ -749,8 +789,16 @@ void destroy_device(Device* device) noexcept
 
 const DeviceCaps& get_device_caps(const Device* device) noexcept { return device->caps; }
 
-// Metal has no compatible tier and no table of heap buffers.
-HeapBufferStats get_heap_buffer_stats(const Device*) noexcept { return {}; }
+uint64 get_pipeline_cache_data(Device*, Span<uint8>) noexcept { return 0; }
+
+HeapBufferStats get_heap_buffer_stats(const Device* device) noexcept
+{
+    assert(device);
+    return {
+        .in_use = static_cast<uint32>(detail::buffer_atomic_load(&device->buffer_map.count)),
+        .high_water = static_cast<uint32>(detail::buffer_atomic_load(&device->buffer_map.high_water)),
+    };
+}
 
 bool supports_texture_format(const Device* device, Format format, TextureUsage usage) noexcept
 {
@@ -777,15 +825,31 @@ Error set_swapchain_format(Device* device, Format format, ColorSpace color_space
     assert(device && !device->drawable && !device->acquired);
     @autoreleasepool
     {
-        if (!device->layer || color_space != ColorSpace::srgb)
-            return Error::unsupported;
-        if (device->layer.pixelFormat == pixel_format(format))
-            return Error::none;
-        if (format != Format::bgra8_unorm && format != Format::bgra8_srgb)
-            return Error::unsupported;
-        device->layer.pixelFormat = pixel_format(format);
+        if (!device->layer || !presentation_format_supported(format, color_space)) return Error::unsupported;
+        if (device->layer.pixelFormat == pixel_format(format)
+            && bool(device->layer.wantsExtendedDynamicRangeContent) == (color_space == ColorSpace::extended_srgb_linear)) return Error::none;
+        configure_presentation(device->layer, format, color_space);
         return Error::none;
     }
+}
+
+Error set_swapchain_vsync(Device* device, bool enabled) noexcept
+{
+    assert(device && !device->drawable && !device->acquired);
+    if (!device->layer) return Error::unsupported;
+#if TARGET_OS_OSX
+    device->layer.displaySyncEnabled = enabled;
+    device->display_sync = enabled;
+    return Error::none;
+#else
+    return enabled ? Error::none : Error::unsupported;
+#endif
+}
+
+bool set_present_interval(Device* device, uint64 nanoseconds) noexcept
+{
+    device->present_interval = double(nanoseconds) * 1.0e-9;
+    return device->layer && device->display_sync;
 }
 
 uint32x2 get_drawable_extent(Device* device) noexcept
@@ -826,6 +890,15 @@ uint64 timeline_completed_value(const TimelineSemaphore* semaphore) noexcept
     }
 }
 
+void signal_timeline(TimelinePoint point) noexcept
+{
+    @autoreleasepool
+    {
+        assert(point.semaphore);
+        point.semaphore->event.signaledValue = point.value;
+    }
+}
+
 void wait_timeline(TimelinePoint point) noexcept
 {
     @autoreleasepool
@@ -843,6 +916,12 @@ void wait_idle(Device* device) noexcept
             [device->queues[i].queue signalEvent:device->queues[i].completion value:++device->queues[i].submitted_value];
         for (uint32 i = 0; i < device->caps.queue_count; ++i)
             while (![device->queues[i].completion waitUntilSignaledValue:device->queues[i].submitted_value timeoutMS:1000]) {}
+        if (device->presentation_queue)
+        {
+            id<MTLCommandBuffer> drained = [device->presentation_queue commandBuffer];
+            [drained commit];
+            [drained waitUntilCompleted];
+        }
     }
 }
 
@@ -851,7 +930,7 @@ GpuHeap create_gpu_heap(Device* device, uint64 byte_count, MemoryType memory) no
     @autoreleasepool
     {
         MTLResourceOptions options = memory == MemoryType::gpu_only ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
-        if (memory == MemoryType::cpu_visible) options |= MTLResourceCPUCacheModeWriteCombined;
+        if (memory == MemoryType::cpu_visible || memory == MemoryType::upload) options |= MTLResourceCPUCacheModeWriteCombined;
         options |= MTLResourceHazardTrackingModeUntracked;
         const MTLSizeAndAlign requirements = [device->metal heapBufferSizeAndAlignWithLength:byte_count options:options];
         if (!requirements.size || !requirements.align) { report_error("GPU heap memory requirements", nil); return {}; }
@@ -869,7 +948,7 @@ GpuHeap create_gpu_heap(Device* device, uint64 byte_count, MemoryType memory) no
             delete owner;
             return {};
         }
-        register_buffer(device, owner, owner->buffer.gpuAddress, byte_count);
+        owner->record = device->buffer_map.insert(owner->buffer.gpuAddress, byte_count, reinterpret_cast<uintptr>(owner->buffer));
         add_resident(device, device->shader_validation ? (id<MTLAllocation>)owner->buffer : (id<MTLAllocation>)owner->heap);
         return {.range = {.cpu = memory == MemoryType::gpu_only ? nullptr : static_cast<byte*>(owner->buffer.contents),
                           .gpu = reinterpret_cast<byte*>(owner->buffer.gpuAddress), .size = byte_count},
@@ -883,7 +962,7 @@ void destroy_gpu_heap(const GpuHeap& heap) noexcept
     {
         if (!heap.owner) return;
         GpuHeapOwner* owner = const_cast<GpuHeapOwner*>(heap.owner);
-        unregister_buffer(owner->device, owner);
+        owner->device->buffer_map.remove(owner->record);
         remove_resident(owner->device, owner->device->shader_validation ? (id<MTLAllocation>)owner->buffer : (id<MTLAllocation>)owner->heap);
         [owner->buffer release];
         [owner->heap release];
@@ -937,12 +1016,11 @@ SizeAlign get_texture_size_align(Device* device, const TextureDesc& desc) noexce
     }
 }
 
-Texture* create_texture(CommandBuffer* commands, const TextureDesc& desc, const TextureHeap& heap, uint64 offset) noexcept
+Texture* create_texture(Device* device, const TextureDesc& desc, const TextureHeap& heap, uint64 offset) noexcept
 {
     @autoreleasepool
     {
-        Device* device = commands->device;
-        assert(commands->recording && !commands->render && heap.owner && heap.owner->device == device);
+        assert(device && heap.owner && heap.owner->device == device);
         MTLTextureDescriptor* descriptor = texture_descriptor(desc);
         id<MTLTexture> texture = [heap.owner->heap newTextureWithDescriptor:descriptor offset:offset];
         [descriptor release];
@@ -963,18 +1041,21 @@ void destroy_texture(Texture* texture) noexcept
     }
 }
 
-void activate_texture_alias(CommandBuffer* commands, Texture* texture) noexcept
+void initialize_texture(CommandBuffer* commands, Texture* texture) noexcept
 {
-    assert(commands && texture && commands->device == texture->device && texture->desc.aliasable);
-    barrier(commands, Stage::all_commands, Access::transfer_write | Access::shader_write | Access::color_write | Access::depth_stencil_write,
-        Stage::all_commands, Access::none);
+    assert(commands && texture && commands->device == texture->device && commands->recording && !commands->render);
+    (void)commands;
+    (void)texture;
 }
 
 RenderView* create_render_view(Texture* texture, const RenderViewDesc& desc) noexcept
 {
     @autoreleasepool
     {
-        return new RenderView{.texture = [texture->texture retain], .mip = desc.mip_level, .slice = desc.slice};
+        id<MTLTexture> view = desc.format == Format::undefined || desc.format == texture->desc.format
+            ? [texture->texture retain] : [texture->texture newTextureViewWithPixelFormat:pixel_format(desc.format)];
+        if (!view) return nullptr;
+        return new RenderView{.texture = view, .mip = desc.mip_level, .slice = desc.slice};
     }
 }
 
@@ -1131,7 +1212,7 @@ void copy_sampler_descriptors(const SamplerDescriptorHeap* source, uint32 source
             [destination->samplers[destination_index + i] release];
             destination->samplers[destination_index + i] = state;
             static_cast<MTLResourceID*>(destination->buffer.contents)[destination_index + i] =
-                static_cast<const MTLResourceID*>(source->buffer.contents)[source_index + i];
+                state ? state.gpuResourceID : MTLResourceID{};
         }
     }
 }
@@ -1364,6 +1445,9 @@ CommandBuffer* begin_commands(CommandPool* pool) noexcept
         [context->arguments setAddress:0 atIndex:1];
         [context->arguments setAddress:0 atIndex:2];
         context->timestamp_count = 0;
+        context->barriers = {};
+        context->compute_publications = {};
+        context->barriers_pending = false;
         context->pso = nullptr;
         context->recording = true;
         context->render_continuation = false;
@@ -1376,6 +1460,8 @@ void end_commands(CommandBuffer* commands) noexcept
     @autoreleasepool
     {
         assert(commands->recording && !commands->render);
+        // A command buffer containing only a barrier still has to publish its queue dependency.
+        if (commands->barriers_pending) compute_encoder(commands);
         end_compute(commands);
         [commands->commands endCommandBuffer];
         commands->recording = false;
@@ -1430,12 +1516,29 @@ SwapchainFrame acquire(CommandBuffer* commands) noexcept
         const uint32x2 size = get_drawable_extent(device);
         if (!size.x || !size.y) return {};
         device->drawable = [[device->layer nextDrawable] retain];
+        device->display_link_drawable = false;
         if (!device->drawable) return {};
         device->acquired = commands;
         commands->acquired = true;
         device->drawable_view = {.texture = device->drawable.texture};
         return {.render_view = &device->drawable_view,
                 .extent = {.x = static_cast<uint32>(device->drawable.texture.width), .y = static_cast<uint32>(device->drawable.texture.height)}};
+    }
+}
+
+SwapchainFrame acquire_metal_drawable(CommandBuffer* commands, void* drawable) noexcept
+{
+    @autoreleasepool
+    {
+        Device* device = commands->device;
+        assert(commands->recording && !commands->render && commands->pool->kind == QueueKind::general && device->layer && !device->drawable && drawable);
+        device->drawable = [(id<CAMetalDrawable>)drawable retain];
+        device->display_link_drawable = true;
+        device->acquired = commands;
+        commands->acquired = true;
+        device->drawable_view = {.texture = device->drawable.texture};
+        return {.render_view = &device->drawable_view,
+            .extent = {.x = static_cast<uint32>(device->drawable.texture.width), .y = static_cast<uint32>(device->drawable.texture.height)}};
     }
 }
 
@@ -1449,8 +1552,29 @@ void submit_and_present(Device* device, const SubmitDesc& desc) noexcept
         assert(found);
         [device->queues[0].queue waitForDrawable:device->drawable];
         submit(device, desc, 0);
-        [device->queues[0].queue signalDrawable:device->drawable];
-        [device->drawable present];
+        const bool timed = !device->display_link_drawable && device->display_sync && device->present_interval > 0.0;
+        if (device->presentation_queue)
+        {
+            // Shared-event waits defer scheduling and therefore presentDrawable's registration until rendering completes.
+            [device->queues[0].queue signalEvent:device->presentation_ready value:device->queues[0].submitted_value];
+            id<MTLCommandBuffer> presentation = [device->presentation_queue commandBuffer];
+            [presentation encodeWaitForEvent:device->presentation_ready value:device->queues[0].submitted_value];
+            if (timed) [presentation presentDrawable:device->drawable afterMinimumDuration:device->present_interval];
+            else [presentation presentDrawable:device->drawable];
+            // Steam can append drawable writes during commit. A following buffer signals completion after all hook-injected work.
+            id<MTLCommandBuffer> completion = [device->presentation_queue commandBuffer];
+            [completion encodeSignalEvent:device->presentation_done value:device->queues[0].submitted_value];
+            [device->queues[0].queue waitForEvent:device->presentation_done value:device->queues[0].submitted_value];
+            [device->queues[0].queue signalDrawable:device->drawable];
+            [presentation commit];
+            [completion commit];
+        }
+        else
+        {
+            [device->queues[0].queue signalDrawable:device->drawable];
+            if (timed) [device->drawable presentAfterMinimumDuration:device->present_interval];
+            else [device->drawable present];
+        }
         [device->drawable release];
         device->acquired->acquired = false;
         device->acquired = nullptr;
@@ -1487,7 +1611,7 @@ void copy_memory(CommandBuffer* commands, GpuRange source, GpuRange destination)
         id<MTLBuffer> source_buffer = resolve_buffer(commands->device, source, &source_offset);
         id<MTLBuffer> destination_buffer = resolve_buffer(commands->device, {.gpu = destination.gpu, .size = source.size}, &destination_offset);
         [compute_encoder(commands) copyFromBuffer:source_buffer sourceOffset:source_offset toBuffer:destination_buffer
-                               destinationOffset:destination_offset size:source.size];
+                                  destinationOffset:destination_offset size:source.size];
     }
 }
 
@@ -1538,8 +1662,8 @@ void copy_memory_to_texture(CommandBuffer* commands, GpuRange source, Texture* d
         id<MTLBuffer> buffer = resolve_buffer(commands->device, {.gpu = source.gpu, .size = copy.size}, &offset);
         for (uint32 slice = 0; slice < copy.slices; ++slice)
             [compute_encoder(commands) copyFromBuffer:buffer sourceOffset:offset + slice * copy.slice_pitch sourceBytesPerRow:copy.row_pitch
-                                 sourceBytesPerImage:copy.image_pitch sourceSize:copy.extent toTexture:destination->texture
-                                    destinationSlice:desc.base_slice + slice destinationLevel:desc.mip_level destinationOrigin:copy.origin];
+                                    sourceBytesPerImage:copy.image_pitch sourceSize:copy.extent toTexture:destination->texture
+                                      destinationSlice:desc.base_slice + slice destinationLevel:desc.mip_level destinationOrigin:copy.origin];
     }
 }
 
@@ -1553,8 +1677,8 @@ void copy_texture_to_memory(CommandBuffer* commands, Texture* source, GpuRange d
         id<MTLBuffer> buffer = resolve_buffer(commands->device, {.gpu = destination.gpu, .size = copy.size}, &offset);
         for (uint32 slice = 0; slice < copy.slices; ++slice)
             [compute_encoder(commands) copyFromTexture:source->texture sourceSlice:desc.base_slice + slice sourceLevel:desc.mip_level sourceOrigin:copy.origin
-                                           sourceSize:copy.extent toBuffer:buffer destinationOffset:offset + slice * copy.slice_pitch
-                               destinationBytesPerRow:copy.row_pitch destinationBytesPerImage:copy.image_pitch];
+                                              sourceSize:copy.extent toBuffer:buffer destinationOffset:offset + slice * copy.slice_pitch
+                                  destinationBytesPerRow:copy.row_pitch destinationBytesPerImage:copy.image_pitch];
     }
 }
 
@@ -1570,8 +1694,19 @@ void barrier(CommandBuffer* commands, Stage before, Access before_access, Stage 
         if (!source || !destination) return;
         const uint64 writes = static_cast<uint64>(Access::transfer_write | Access::shader_write | Access::color_write | Access::depth_stencil_write);
         const MTL4VisibilityOptions visibility = (static_cast<uint64>(before_access) & writes) ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone;
-        [compute_encoder(commands) barrierAfterStages:source beforeQueueStages:destination visibilityOptions:visibility];
-        end_compute(commands);
+        if (commands->compute)
+        {
+            accumulate_barrier(commands->compute_publications, source, destination, visibility);
+            compute_queue_wait(commands, source, destination, visibility);
+            if ((source & compute_stages) && (destination & compute_stages))
+                [commands->compute barrierAfterEncoderStages:source & compute_stages beforeEncoderStages:destination & compute_stages
+                                           visibilityOptions:visibility];
+        }
+        else
+        {
+            accumulate_barrier(commands->barriers, source, destination, visibility);
+            commands->barriers_pending = true;
+        }
     }
 }
 
@@ -1704,6 +1839,7 @@ void begin_render_pass(CommandBuffer* commands, const RenderingDesc& desc, Rende
     {
         assert(commands->recording && !commands->render && commands->pool->kind == QueueKind::general && desc.colors.size <= 8);
         end_compute(commands);
+        MTL4RenderPassDescriptor* pass = commands->pass;
         RenderView* area = desc.colors.size ? desc.colors.data[0].render_view :
                            desc.depth.render_view ? desc.depth.render_view : desc.stencil.render_view;
         for (uint32 i = 0; i < 8; ++i)
@@ -1711,32 +1847,33 @@ void begin_render_pass(CommandBuffer* commands, const RenderingDesc& desc, Rende
             if (i < desc.colors.size)
             {
                 const ColorAttachment& color = desc.colors.data[i];
-                render_attachment(commands->pass.colorAttachments[i], color.render_view, color.load, color.store);
-                commands->pass.colorAttachments[i].clearColor = MTLClearColorMake(color.clear.x, color.clear.y, color.clear.z, color.clear.w);
+                render_attachment(pass.colorAttachments[i], color.render_view, color.load, color.store);
+                pass.colorAttachments[i].clearColor = MTLClearColorMake(color.clear.x, color.clear.y, color.clear.z, color.clear.w);
                 if (!area) area = color.render_view;
             }
-            else commands->pass.colorAttachments[i].texture = nil;
+            else pass.colorAttachments[i].texture = nil;
         }
-        render_attachment(commands->pass.depthAttachment, desc.depth.render_view, desc.depth.load, desc.depth.store);
-        commands->pass.depthAttachment.clearDepth = desc.depth.clear;
-        render_attachment(commands->pass.stencilAttachment, desc.stencil.render_view, desc.stencil.load, desc.stencil.store);
-        commands->pass.stencilAttachment.clearStencil = desc.stencil.clear;
+        render_attachment(pass.depthAttachment, desc.depth.render_view, desc.depth.load, desc.depth.store);
+        pass.depthAttachment.clearDepth = desc.depth.clear;
+        render_attachment(pass.stencilAttachment, desc.stencil.render_view, desc.stencil.load, desc.stencil.store);
+        pass.stencilAttachment.clearStencil = desc.stencil.clear;
         assert(area);
         const NSUInteger width = area->texture.width >> area->mip;
         const NSUInteger height = area->texture.height >> area->mip;
-        commands->pass.renderTargetWidth = width ? width : 1;
-        commands->pass.renderTargetHeight = height ? height : 1;
+        pass.renderTargetWidth = width ? width : 1;
+        pass.renderTargetHeight = height ? height : 1;
         commands->render_continuation = flags != RenderingFlags::none;
         MTL4RenderEncoderOptions options = (static_cast<uint32>(flags) & static_cast<uint32>(RenderingFlags::suspending)) != 0 ?
                                           MTL4RenderEncoderOptionSuspending : MTL4RenderEncoderOptionNone;
         if ((static_cast<uint32>(flags) & static_cast<uint32>(RenderingFlags::resuming)) != 0) options |= MTL4RenderEncoderOptionResuming;
         commands->render = [[native_commands(commands) renderCommandEncoderWithDescriptor:commands->pass options:options] retain];
+        flush_barriers(commands, commands->render);
         [commands->render setArgumentTable:commands->arguments atStages:render_stages];
         [commands->render setFrontFacingWinding:MTLWindingCounterClockwise];
         [commands->render setViewport:MTLViewport{0, double(height ? height : 1), double(width ? width : 1), -double(height ? height : 1), 0, 1}];
         [commands->render setScissorRect:MTLScissorRect{0, 0, width ? width : 1, height ? height : 1}];
         [commands->render setDepthStencilState:depth_state(commands->pool, {})];
-        if (commands->pso && commands->pso->render) bind_pso(commands, commands->pso);
+        commands->pso = nullptr;
     }
 }
 
@@ -1745,17 +1882,19 @@ void end_render_pass(CommandBuffer* commands) noexcept
     @autoreleasepool
     {
         assert(commands->render);
+        MTL4RenderPassDescriptor* pass = commands->pass;
         [commands->render endEncoding];
         [commands->render release];
         commands->render = nil;
+        commands->pso = nullptr;
         if (commands->render_continuation)
         {
             [commands->commands endCommandBuffer];
             commands->commands = nil;
         }
-        for (uint32 i = 0; i < 8; ++i) commands->pass.colorAttachments[i].texture = nil;
-        commands->pass.depthAttachment.texture = nil;
-        commands->pass.stencilAttachment.texture = nil;
+        for (uint32 i = 0; i < 8; ++i) pass.colorAttachments[i].texture = nil;
+        pass.depthAttachment.texture = nil;
+        pass.stencilAttachment.texture = nil;
     }
 }
 
@@ -1802,10 +1941,10 @@ void bind_pso(CommandBuffer* commands, const PSO* pso) noexcept
         {
             assert(!commands->render);
             if (commands->compute) [commands->compute setComputePipelineState:pso->compute];
-            else compute_encoder(commands);
         }
-        else if (commands->render)
+        else
         {
+            assert(commands->render);
             [commands->render setRenderPipelineState:pso->render];
             [commands->render setCullMode:pso->rasterization.cull == CullMode::none ? MTLCullModeNone :
                                          pso->rasterization.cull == CullMode::clockwise ? MTLCullModeBack : MTLCullModeFront];
@@ -1859,7 +1998,8 @@ void draw_indirect(CommandBuffer* commands, const void* root, GpuRange arguments
         root_data(commands, root);
         if (!stride) stride = sizeof(MTLDrawPrimitivesIndirectArguments);
         for (uint32 i = 0; i < draw_count; ++i)
-            [commands->render drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:reinterpret_cast<uintptr>(arguments.gpu) + i * stride];
+            [commands->render drawPrimitives:MTLPrimitiveTypeTriangle
+                             indirectBuffer:reinterpret_cast<uintptr>(arguments.gpu) + i * stride];
     }
 }
 
@@ -1894,7 +2034,8 @@ void dispatch_indirect(CommandBuffer* commands, const void* root, GpuRange argum
     {
         assert(commands->pso && commands->pso->compute);
         root_data(commands, root);
-        [compute_encoder(commands) dispatchThreadgroupsWithIndirectBuffer:reinterpret_cast<uintptr>(arguments.gpu) threadsPerThreadgroup:commands->pso->threads];
+        [compute_encoder(commands) dispatchThreadgroupsWithIndirectBuffer:reinterpret_cast<uintptr>(arguments.gpu)
+                                                   threadsPerThreadgroup:commands->pso->threads];
     }
 }
 
