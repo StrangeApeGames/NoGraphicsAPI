@@ -1676,6 +1676,20 @@ void append_capability_diagnostic(Span<char> message, const char* subject, Span<
     }
 }
 
+#if defined(_WIN32)
+// NVIDIA 610.88 crashed in nvoglv64 on the native heap path with buffer commands.
+// Use the compatible tier for this combination, even when descriptor buffers are also advertised.
+constexpr bool needs_compatible_tier(VkDriverId driver, bool native_heap, bool address_commands) noexcept
+{
+    return driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY && native_heap && !address_commands;
+}
+
+static_assert(needs_compatible_tier(VK_DRIVER_ID_NVIDIA_PROPRIETARY, true, false));
+static_assert(!needs_compatible_tier(VK_DRIVER_ID_NVIDIA_PROPRIETARY, true, true));
+static_assert(!needs_compatible_tier(VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, false));
+static_assert(!needs_compatible_tier(VK_DRIVER_ID_AMD_PROPRIETARY, true, false));
+#endif
+
 Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, bool khr_surface_maintenance1, bool ext_surface_maintenance1,
                         const DeviceDesc& desc, Candidate& output) noexcept
 {
@@ -1808,6 +1822,12 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     }
     if (output.rejection_reason[0]) return Error::unsupported;
 
+#if !defined(NOGRAPHICSAPI_TEST_BUFFER_COMMANDS)
+    result.address_commands = address_commands_extension && features.address_commands.deviceAddressCommands == VK_TRUE;
+#endif
+#if defined(_WIN32)
+    if (needs_compatible_tier(result.vulkan12_properties.driverID, native_heap, result.address_commands)) try_full_tier = false;
+#endif
     bool full_tier_supported = false;
     if (try_full_tier)
     {
@@ -1828,9 +1848,6 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     {
         result.tier = DeviceTier::full;
         result.descriptor_heap = native_heap;
-#if !defined(NOGRAPHICSAPI_TEST_BUFFER_COMMANDS)
-        result.address_commands = address_commands_extension && features.address_commands.deviceAddressCommands == VK_TRUE;
-#endif
     }
     else
     {

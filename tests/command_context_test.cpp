@@ -70,7 +70,8 @@ bool test_descriptor_heaps(gpu::Device* device, gpu::TimelineSemaphore* timeline
 
     gpu::CommandPool* pool = gpu::create_command_pool(device);
     gpu::CommandBuffer* commands = gpu::begin_commands(pool);
-    gpu::copy_sampler_descriptors(sampler_heap, 0, sampler_heap, 1, 1);
+    if (gpu::get_device_caps(device).tier == gpu::DeviceTier::full)
+        gpu::copy_sampler_descriptors(sampler_heap, 0, sampler_heap, 1, 1);
     gpu::set_texture_descriptor_heap(commands, texture_heap);
     gpu::set_sampler_descriptor_heap(commands, sampler_heap);
     gpu::set_viewport(commands, {.x = 1.0f, .y = 2.0f, .width = 3.0f, .height = 4.0f, .min_depth = 0.25f, .max_depth = 0.75f});

@@ -127,7 +127,8 @@ Vulkan 1.4 alone is insufficient. Required extensions include:
 - [`VK_EXT_descriptor_heap`][descriptor-heap] with `VK_KHR_shader_untyped_pointers`, or `VK_EXT_descriptor_buffer` — application-owned descriptor storage.
 - [`VK_EXT_mesh_shader`][mesh-shader] — task and mesh shaders.
 
-[`VK_KHR_device_address_commands`][address-commands] is optional: without it, command addresses resolve to backing buffers and offsets.
+Without [`VK_KHR_device_address_commands`][address-commands], command addresses resolve to backing buffers and offsets.
+On Windows, NVIDIA drivers using native descriptor heaps need device-address commands for the full tier.
 [`VK_KHR_unified_image_layouts`][unified-layouts] is optional and makes the backend's common image layout efficient.
 See the [Vulkan implementation](docs/vulkan-support.md) for the complete feature contract.
 

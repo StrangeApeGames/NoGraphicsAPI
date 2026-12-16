@@ -50,7 +50,12 @@ persist Vulkan's pipeline cache across runs.
 
 `create_device()` picks `DeviceTier::full` or `DeviceTier::compatible` and reports it in `DeviceCaps::tier`.
 A device with Vulkan 1.4, `VK_EXT_mesh_shader`, `shaderFloat16`, and either `VK_EXT_descriptor_heap` +
-`VK_KHR_shader_untyped_pointers` or `VK_EXT_descriptor_buffer` gets the full tier. Older Vulkan 1.3 GPUs
+`VK_KHR_shader_untyped_pointers` or `VK_EXT_descriptor_buffer` normally gets the full tier.
+On Windows, NVIDIA's proprietary driver uses the compatible tier when native descriptor heaps are selected
+but device-address commands are unavailable. This avoids a driver crash observed on an RTX 3060 Ti with
+610.88. The descriptor-buffer path and devices with device-address commands keep their usual selection.
+
+Older Vulkan 1.3 GPUs
 such as GTX 10, RX 5000/6000, Polaris, Arc, or Iris Xe get the compatible tier when they have `maintenance5`
 (core 1.4 or `VK_KHR_maintenance5`) and Vulkan 1.2 descriptor indexing (runtime arrays, partially bound,
 update-after-bind sampled images, storage images and samplers, non-uniform sampled-image indexing).
